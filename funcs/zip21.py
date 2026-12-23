@@ -1,3 +1,47 @@
+def _bridge_chains(tick):
+    chains, _ = get(tick, 'bridge_chains', None)
+    if chains is None:
+        chains = ['base']
+    return chains
+
+
+def _normalize_chain(chain):
+    assert type(chain) is str
+    chain = chain.lower()
+    assert len(chain) > 0 and len(chain) <= 42
+    assert set(chain) <= set(string.ascii_lowercase+string.digits+'-_')
+    return chain
+
+
+def bridge_update_chains(info, args):
+    tick = args['a'][0]
+    assert type(tick) is str
+    assert len(tick) > 0 and len(tick) < 42
+    assert tick[0] in string.ascii_uppercase
+    assert set(tick) <= set(string.ascii_uppercase+string.digits+'_')
+
+    assert args['f'] == 'bridge_update_chains'
+    functions, _ = get('asset', 'functions', [], tick)
+    assert args['f'] in functions
+
+    asset_owner, _ = get('asset', 'owner', None, tick)
+    assert asset_owner
+    sender = info['sender']
+    addr = handle_lookup(sender)
+    assert addr == asset_owner, "Only the asset owner can perform this operation"
+
+    chains = args['a'][1]
+    assert type(chains) is list
+    updated = []
+    for chain in chains:
+        chain = _normalize_chain(chain)
+        if chain not in updated:
+            updated.append(chain)
+
+    put(addr, tick, 'bridge_chains', updated)
+    event('BridgeChainsUpdated', [tick, updated])
+
+
 def bridge_incoming(info, args):
     tick = args['a'][0]
     assert type(tick) is str
@@ -26,8 +70,9 @@ def bridge_incoming(info, args):
     else:
         assert len(receiver) > 4
 
-    chain = args['a'][3].lower()
-    assert chain in ['base']
+    chain = _normalize_chain(args['a'][3])
+    chains = _bridge_chains(tick)
+    assert chain in chains, "Unsupported chain: %s" % chain
     tx_hash = args['a'][4].lower().replace('0x', '')
     assert len(tx_hash) == 64
 
@@ -60,6 +105,10 @@ def bridge_outgoing(info, args):
     amount = int(args['a'][1])
     assert amount > 0
 
+    chain = _normalize_chain(args['a'][2])
+    chains = _bridge_chains(tick)
+    assert chain in chains, "Unsupported chain: %s" % chain
+
     sender = info['sender']
     addr = handle_lookup(sender)
 
@@ -76,9 +125,6 @@ def bridge_outgoing(info, args):
     asset_owner, _ = get('asset', 'owner', None, tick)
     assert asset_owner
     put(asset_owner, tick, 'total', total)
-
-    chain = args['a'][2]
-    assert chain in ['base']
 
     event('BridgeOut', [tick, amount, sender, chain])
 
@@ -140,8 +186,9 @@ def bridge_set_outgoing_fee(info, args):
     functions, _ = get('asset', 'functions', [], tick)
     assert args['f'] in functions
 
-    chain = args['a'][1]
-    assert chain in ['base']
+    chain = _normalize_chain(args['a'][1])
+    chains = _bridge_chains(tick)
+    assert chain in chains, "Unsupported chain: %s" % chain
 
     fee = int(args['a'][2])
     assert fee > 0
@@ -151,5 +198,5 @@ def bridge_set_outgoing_fee(info, args):
     addr = handle_lookup(sender)
     assert addr == asset_owner, "Only the asset owner can perform this operation"
 
-    put(asset_owner, tick, 'bridgeout_fee', fee)
-    event('BridgeOutFeeChanged', [tick, fee])
+    put(asset_owner, tick, 'bridgeout_fee', fee, chain)
+    event('BridgeOutFeeChanged', [tick, chain, fee])
