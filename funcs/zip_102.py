@@ -5,7 +5,7 @@ All public functions/states prefixed with card3k_.
 Functions:
 - card3k_init / card3k_update
 - card3k_set_character
-- card3k_mint
+- card3k_mint / card3k_set_team
 - card3k_pvp_new / card3k_pvp_join / card3k_pvp_close / card3k_pvp_move
 - card3k_exp_upgrade
 - card3k_location_move
@@ -94,39 +94,105 @@ def _card3k_save_card(addr, card):
     put(addr, CARD3K_NS, 'card', card, str(card['id']))
 
 
-def _card3k_team_get(addr):
-    team, _ = get(CARD3K_NS, 'team', [], addr)
-    if team is None:
-        team = []
-    return list(team)
+def _card3k_player_get(addr):
+    """Per-player state: team (<=5 active cards) + others (unfielded owned cards)."""
+    player, _ = get(CARD3K_NS, 'player', None, addr)
+    if player is not None:
+        player = dict(player)
+        team = player.get('team')
+        others = player.get('others')
+        player['team'] = [str(x) for x in team] if team is not None else []
+        player['others'] = [str(x) for x in others] if others is not None else []
+        return player
+    # migrate legacy card3k-team:<addr> state if present
+    old_team, _ = get(CARD3K_NS, 'team', None, addr)
+    if old_team is not None:
+        old = [str(x) for x in old_team]
+        player = {'team': old[:CARD3K_HAND_SIZE], 'others': old[CARD3K_HAND_SIZE:]}
+        put(addr, CARD3K_NS, 'player', player, addr)
+        return player
+    return {'team': [], 'others': []}
 
 
-def _card3k_team_add(addr, card_id):
-    team = _card3k_team_get(addr)
+def _card3k_player_save(addr, player):
+    put(addr, CARD3K_NS, 'player', player, addr)
+
+
+def _card3k_player_add(addr, card_id):
     cid = str(int(card_id))
-    if cid not in team:
-        team.append(cid)
-    put(addr, CARD3K_NS, 'team', team, addr)
+    player = _card3k_player_get(addr)
+    team = player['team']
+    others = player['others']
+    if cid not in team and cid not in others:
+        if len(team) < CARD3K_HAND_SIZE:
+            team.append(cid)
+        else:
+            others.append(cid)
+    _card3k_player_save(addr, player)
 
 
-def _card3k_team_remove(addr, card_id):
+def _card3k_player_remove(addr, card_id):
     cid = str(int(card_id))
-    team = _card3k_team_get(addr)
-    out = []
-    for item in team:
+    player = _card3k_player_get(addr)
+    out_team = []
+    for item in player['team']:
         if str(item) != cid:
-            out.append(item)
-    put(addr, CARD3K_NS, 'team', out, addr)
+            out_team.append(item)
+    out_others = []
+    for item in player['others']:
+        if str(item) != cid:
+            out_others.append(item)
+    while len(out_team) < CARD3K_HAND_SIZE and len(out_others) > 0:
+        out_team.append(out_others.pop(0))
+    player['team'] = out_team
+    player['others'] = out_others
+    _card3k_player_save(addr, player)
+
+
+def _card3k_active_pve(addr):
+    """Resolve a user's active PVE game id, clearing stale pointers."""
+    gid, _ = get(CARD3K_NS, 'pve_active', None, addr)
+    if gid is None:
+        return None
+    gid = str(gid)
+    state, _ = get(CARD3K_NS, 'pve', None, gid)
+    if state is None or state.get('status') != 'active' or state.get('player') != addr:
+        put(addr, CARD3K_NS, 'pve_active', None, addr)
+        return None
+    return gid
+
+
+def _card3k_assert_no_active_game(addr, allow_pvp):
+    cur_pvp = _card3k_active_pvp(addr)
+    if allow_pvp is not None:
+        assert cur_pvp is None or cur_pvp == allow_pvp, 'card3k_already_in_pvp'
+    else:
+        assert cur_pvp is None, 'card3k_already_in_pvp'
+    assert _card3k_active_pve(addr) is None, 'card3k_already_in_pve'
+
+
+def _card3k_set_active_pve(addr, game_id):
+    put(addr, CARD3K_NS, 'pve_active', str(game_id), addr)
+
+
+def _card3k_clear_active_pve(addr, game_id=None):
+    if game_id is None:
+        put(addr, CARD3K_NS, 'pve_active', None, addr)
+        return
+    gid = str(game_id)
+    cur, _ = get(CARD3K_NS, 'pve_active', None, addr)
+    if cur is not None and str(cur) == gid:
+        put(addr, CARD3K_NS, 'pve_active', None, addr)
 
 
 def _card3k_transfer_card(card, to_addr):
     """Move a real card between collections; game control is never card ownership."""
     from_addr = card['owner']
-    assert card.get('locked_by') is None, 'card3k_card_locked'
+    _card3k_assert_no_active_game(from_addr, None)
     card['owner'] = to_addr
     _card3k_save_card(to_addr, card)
-    _card3k_team_remove(from_addr, card['id'])
-    _card3k_team_add(to_addr, card['id'])
+    _card3k_player_remove(from_addr, card['id'])
+    _card3k_player_add(to_addr, card['id'])
 
 
 def _card3k_next_counter(name):
@@ -158,14 +224,16 @@ def _card3k_new_card(addr, char, owner_addr):
             'd': int(char['stats']['d']),
             'l': int(char['stats']['l']),
         },
-        'locked_by': None,
     }
     put(addr, CARD3K_NS, 'card', card, str(card_id))
-    _card3k_team_add(addr, card_id)
+    _card3k_player_add(addr, card_id)
     return card
 
 
-def _card3k_lock_cards(card_ids, game_id, owner_addr=None):
+def _card3k_select_cards(card_ids, owner_addr, allow_pvp):
+    """Validate card ids for a game without mutating card state."""
+    if owner_addr is not None:
+        _card3k_assert_no_active_game(owner_addr, allow_pvp)
     cards = []
     seen = set()
     for raw in card_ids:
@@ -175,20 +243,8 @@ def _card3k_lock_cards(card_ids, game_id, owner_addr=None):
         card, _, _ = _card3k_get_card(cid)
         if owner_addr is not None:
             assert card['owner'] == owner_addr, 'card3k_not_owner'
-        assert card.get('locked_by') is None, 'card3k_card_locked'
         cards.append(card)
-    for card in cards:
-        card['locked_by'] = str(game_id)
-        _card3k_save_card(card['owner'], card)
     return cards
-
-
-def _card3k_unlock_cards(card_ids):
-    for raw in card_ids:
-        cid = str(int(raw))
-        card, _, _ = _card3k_get_card(cid)
-        card['locked_by'] = None
-        _card3k_save_card(card['owner'], card)
 
 
 def _card3k_assert_cards_owned_by(cards, addr):
@@ -315,11 +371,14 @@ def _card3k_game_hands_map(state):
 
 
 def _card3k_placed_set(state):
-    placed = state.get('placed', {})
-    out = {}
-    for k in placed:
-        out[str(k)] = placed[k]
-    return out
+    """Cards already on board, derived from board: {card_id: cell}."""
+    placed = {}
+    idx = 0
+    for cid in state.get('board', []):
+        if cid is not None:
+            placed[str(cid)] = idx
+        idx += 1
+    return placed
 
 
 def _card3k_is_board_full(board):
@@ -327,6 +386,65 @@ def _card3k_is_board_full(board):
         if cell is None:
             return False
     return True
+
+
+def _card3k_active_pvp(addr):
+    """Resolve a user's active PVP game id, clearing stale pointers."""
+    gid, _ = get(CARD3K_NS, 'pvp_active', None, addr)
+    if gid is None:
+        return None
+    gid = str(gid)
+    state, _ = get(CARD3K_NS, 'pvp', None, gid)
+    if state is None or state.get('status') not in ('waiting', 'active'):
+        _card3k_clear_active_pvp(addr, gid)
+        return None
+    if addr != state.get('creator') and addr != state.get('opponent'):
+        _card3k_clear_active_pvp(addr, gid)
+        return None
+    return gid
+
+
+def _card3k_set_active_pvp(addr, game_id):
+    put(addr, CARD3K_NS, 'pvp_active', str(game_id), addr)
+
+
+def _card3k_clear_active_pvp(addr, game_id):
+    gid = str(game_id)
+    cur, _ = get(CARD3K_NS, 'pvp_active', None, addr)
+    if cur is not None and str(cur) == gid:
+        put(addr, CARD3K_NS, 'pvp_active', None, addr)
+
+
+def _card3k_pvp_invite(addr):
+    """Resolve a user's pending PVP invite, clearing stale pointers."""
+    gid, _ = get(CARD3K_NS, 'pvp_invite', None, addr)
+    if gid is None:
+        return None
+    gid = str(gid)
+    state, _ = get(CARD3K_NS, 'pvp', None, gid)
+    if state is None or state.get('status') != 'waiting' or state.get('opponent') != addr:
+        _card3k_clear_pvp_invite(addr, gid)
+        return None
+    return gid
+
+
+def _card3k_set_pvp_invite(addr, game_id):
+    put(addr, CARD3K_NS, 'pvp_invite', str(game_id), addr)
+
+
+def _card3k_clear_pvp_invite(addr, game_id):
+    gid = str(game_id)
+    cur, _ = get(CARD3K_NS, 'pvp_invite', None, addr)
+    if cur is not None and str(cur) == gid:
+        put(addr, CARD3K_NS, 'pvp_invite', None, addr)
+
+
+def _card3k_clear_pvp_participants(state):
+    gid = str(state['id'])
+    _card3k_clear_active_pvp(state['creator'], gid)
+    if state.get('opponent') is not None:
+        _card3k_clear_active_pvp(state['opponent'], gid)
+        _card3k_clear_pvp_invite(state['opponent'], gid)
 
 
 def _card3k_other(addr, a, b):
@@ -359,8 +477,7 @@ def _card3k_settle_pvp(state):
         state['result'] = 'draw'
         state['winner'] = None
         _card3k_award_pvp(state, creator, opponent, True)
-    _card3k_unlock_cards(hands.get(creator, []))
-    _card3k_unlock_cards(hands.get(opponent, []))
+    _card3k_clear_pvp_participants(state)
     return state
 
 
@@ -497,14 +614,30 @@ def _card3k_runtime_board(state):
     if legacy:
         return _card3k_copy_board(board)
     control = state.get('board_control', {})
+    # control maps addr -> [cell index, ...]; support legacy card_id -> addr maps
+    cell_owner = {}
+    cid_to_idx = {}
+    idx = 0
+    for raw_cid in board:
+        if raw_cid is not None:
+            cid_to_idx[str(raw_cid)] = idx
+        idx += 1
+    for k in control:
+        val = control[k]
+        if type(val) is list:
+            for raw_idx in val:
+                cell_owner[int(raw_idx)] = k
+        elif type(val) is str and str(k) in cid_to_idx:
+            cell_owner[cid_to_idx[str(k)]] = val
     out = []
+    idx = 0
     for raw_cid in board:
         if raw_cid is None:
             out.append(None)
         else:
             cid = str(raw_cid)
             card, _, cid = _card3k_get_card_any(state, cid)
-            owner = control.get(cid)
+            owner = cell_owner.get(idx)
             assert owner is not None, 'card3k_board_control_missing'
             out.append({
                 'card_id': cid,
@@ -516,20 +649,27 @@ def _card3k_runtime_board(state):
                     'd': int(card['stats']['d']), 'l': int(card['stats']['l']),
                 },
             })
+        idx += 1
     return out
 
 
 def _card3k_store_compact_board(state, board):
-    """Persist only card ids in board; flip ownership lives in a separate map."""
+    """Persist only card ids in board; ownership as addr: [cell, ...]."""
     ids = []
     control = {}
+    idx = 0
     for cell in board:
         if cell is None:
             ids.append(None)
         else:
             cid = str(cell['card_id'])
             ids.append(cid)
-            control[cid] = cell['owner']
+            owner = cell['owner']
+            if owner in control:
+                control[owner].append(idx)
+            else:
+                control[owner] = [idx]
+        idx += 1
     state['board'] = ids
     state['board_control'] = control
     return state
@@ -672,7 +812,6 @@ def _card3k_make_state_card_from_char(char, owner, card_id):
             'd': int(char['stats']['d']),
             'l': int(char['stats']['l']),
         },
-        'locked_by': None,
     }
 
 
@@ -778,6 +917,34 @@ def card3k_mint(info, args):
     return {'ok': True, 'cards': minted}
 
 
+def card3k_set_team(info, args):
+    """Player picks up to 5 owned unlocked cards as team; the rest go to others."""
+    assert args['f'] == 'card3k_set_team'
+    addr = _card3k_addr(info)
+    _card3k_ensure_init()
+    _card3k_assert_no_active_game(addr, None)
+    a = args.get('a', [])
+    assert len(a) >= 1 and type(a[0]) is list, 'card3k_bad_team'
+    selected = []
+    for raw in a[0]:
+        cid = str(int(raw))
+        assert cid not in selected, 'card3k_duplicate_card'
+        card, owner, _ = _card3k_get_card(cid)
+        assert owner == addr or card.get('owner') == addr, 'card3k_not_card_owner'
+        selected.append(cid)
+    assert len(selected) <= CARD3K_HAND_SIZE, 'card3k_team_too_big'
+    player = _card3k_player_get(addr)
+    others = []
+    for cid in player['team'] + player['others']:
+        if cid not in selected:
+            others.append(cid)
+    player['team'] = selected
+    player['others'] = others
+    _card3k_player_save(addr, player)
+    event('Card3kTeamSet', [addr, selected, others])
+    return {'ok': True, 'team': selected, 'others': others}
+
+
 def card3k_location_move(info, args):
     assert args['f'] == 'card3k_location_move'
     addr = _card3k_addr(info)
@@ -816,9 +983,31 @@ def card3k_pvp_new(info, args):
         opponent = str(a[1]).lower()
         assert opponent != addr, 'card3k_self_match'
 
+    # One active PVP per user; a pending invite also occupies the invitee.
+    # Reject with a failure event (not an assert) so the event is emitted.
+    if _card3k_active_pvp(addr) is not None:
+        event('Card3kPvpNewFailed', [addr, opponent, 'card3k_already_in_pvp'])
+        return {'ok': False, 'reason': 'card3k_already_in_pvp'}
+    if _card3k_pvp_invite(addr) is not None:
+        event('Card3kPvpNewFailed', [addr, opponent, 'card3k_already_invited'])
+        return {'ok': False, 'reason': 'card3k_already_invited'}
+    if _card3k_active_pve(addr) is not None:
+        event('Card3kPvpNewFailed', [addr, opponent, 'card3k_already_in_pve'])
+        return {'ok': False, 'reason': 'card3k_already_in_pve'}
+    if opponent is not None:
+        if _card3k_active_pvp(opponent) is not None:
+            event('Card3kPvpNewFailed', [addr, opponent, 'card3k_opponent_in_pvp'])
+            return {'ok': False, 'reason': 'card3k_opponent_in_pvp'}
+        if _card3k_pvp_invite(opponent) is not None:
+            event('Card3kPvpNewFailed', [addr, opponent, 'card3k_opponent_invited'])
+            return {'ok': False, 'reason': 'card3k_opponent_invited'}
+        if _card3k_active_pve(opponent) is not None:
+            event('Card3kPvpNewFailed', [addr, opponent, 'card3k_opponent_in_pve'])
+            return {'ok': False, 'reason': 'card3k_opponent_in_pve'}
+
     manager = _card3k_ensure_init()
     game_id = str(_card3k_next_counter_as(manager, 'game_count'))
-    cards = _card3k_lock_cards(selected, game_id, addr)
+    cards = _card3k_select_cards(selected, addr, None)
     card_ids = _card3k_assert_cards_owned_by(cards, addr)
 
     state = {
@@ -830,12 +1019,14 @@ def card3k_pvp_new(info, args):
         'board': _card3k_board_empty(),
         'board_control': {},
         'hands': {addr: card_ids},
-        'placed': {},
         'move_no': 0,
         'winner': None,
         'result': None,
     }
     put(addr, CARD3K_NS, 'pvp', state, game_id)
+    _card3k_set_active_pvp(addr, game_id)
+    if opponent is not None:
+        _card3k_set_pvp_invite(opponent, game_id)
     event('Card3kPvpNew', [game_id, addr, opponent, card_ids])
     return {'ok': True, 'game_id': game_id, 'status': state['status']}
 
@@ -856,8 +1047,12 @@ def card3k_pvp_join(info, args):
     assert addr != state['creator'], 'card3k_self_join'
     if state.get('opponent') is not None:
         assert addr == state['opponent'], 'card3k_not_invited'
-    # lock joiner cards
-    cards = _card3k_lock_cards(selected, game_id, addr)
+        assert _card3k_pvp_invite(addr) == game_id, 'card3k_no_invite'
+    else:
+        # one active pvp per user; pending invites also block joining another game
+        assert _card3k_active_pvp(addr) is None, 'card3k_already_in_pvp'
+        assert _card3k_pvp_invite(addr) is None, 'card3k_already_invited'
+    cards = _card3k_select_cards(selected, addr, None)
     card_ids = _card3k_assert_cards_owned_by(cards, addr)
 
     state = dict(state)
@@ -868,6 +1063,9 @@ def card3k_pvp_join(info, args):
     state['status'] = 'active'
     state['turn'] = state['creator']
     put(owner or state['creator'], CARD3K_NS, 'pvp', state, game_id)
+    _card3k_set_active_pvp(state['creator'], game_id)
+    _card3k_set_active_pvp(addr, game_id)
+    _card3k_clear_pvp_invite(addr, game_id)
     event('Card3kPvpJoin', [game_id, addr, card_ids])
     return {'ok': True, 'game_id': game_id, 'status': state['status']}
 
@@ -884,32 +1082,17 @@ def card3k_pvp_close(info, args):
     assert addr == state.get('creator') or addr == state.get('opponent'), 'card3k_not_player'
 
     state = dict(state)
-    hands = _card3k_game_hands_map(state)
     status = state.get('status')
     if status == 'waiting':
-        # unlock creator cards
-        _card3k_unlock_cards(hands.get(state['creator'], []))
-        state['status'] = 'closed'
-        state['result'] = 'cancelled'
-        state['winner'] = None
-        put(owner or state['creator'], CARD3K_NS, 'pvp', state, game_id)
+        _card3k_clear_pvp_participants(state)
+        put(owner or state['creator'], CARD3K_NS, 'pvp', None, game_id)
         event('Card3kPvpClose', [game_id, addr, 'cancelled'])
         return {'ok': True, 'status': 'closed', 'result': 'cancelled'}
 
     assert status == 'active', 'card3k_game_not_active'
     # active close: entertainment mode, no exp for both sides
-    creator = state['creator']
-    opponent = state['opponent']
-    if opponent is not None:
-        _card3k_unlock_cards(hands.get(creator, []))
-        _card3k_unlock_cards(hands.get(opponent, []))
-    else:
-        _card3k_unlock_cards(hands.get(creator, []))
-    state['status'] = 'closed'
-    state['result'] = 'closed_no_reward'
-    state['winner'] = None
-    state['closed_by'] = addr
-    put(owner or state['creator'], CARD3K_NS, 'pvp', state, game_id)
+    _card3k_clear_pvp_participants(state)
+    put(owner or state['creator'], CARD3K_NS, 'pvp', None, game_id)
     event('Card3kPvpClose', [game_id, addr, 'closed_no_reward'])
     return {'ok': True, 'status': 'closed', 'result': 'closed_no_reward'}
 
@@ -924,12 +1107,9 @@ def _card3k_apply_pvp_move(state, addr, card_id, cell):
     card, cid = _card3k_require_player_card(state, addr, card_id)
 
     flips = _card3k_place_and_flip(board, cell, card, addr)
-    placed = _card3k_placed_set(state)
-    placed[cid] = cell
 
     state = dict(state)
     _card3k_store_compact_board(state, board)
-    state['placed'] = placed
     state['move_no'] = int(state.get('move_no', 0)) + 1
     state['last_move'] = {'by': addr, 'card_id': cid, 'cell': cell, 'flips': flips}
 
@@ -954,10 +1134,15 @@ def card3k_pvp_move(info, args):
     state, owner = get(CARD3K_NS, 'pvp', None, game_id)
     assert state is not None, 'card3k_game_not_found'
     new_state, flips = _card3k_apply_pvp_move(dict(state), addr, card_id, cell)
-    put(owner or state['creator'], CARD3K_NS, 'pvp', new_state, game_id)
-    event('Card3kPvpMove', [game_id, addr, card_id, int(cell), flips, new_state['status'], new_state.get('result')])
     if new_state.get('status') == 'finished':
+        # exp already awarded in _card3k_settle_pvp (winner 2 / loser 1 / draw 1 each);
+        # clear the finished game state
+        put(owner or state['creator'], CARD3K_NS, 'pvp', None, game_id)
+        event('Card3kPvpMove', [game_id, addr, card_id, int(cell), flips, 'finished', new_state.get('result')])
         event('Card3kPvpSettled', [game_id, new_state.get('result'), new_state.get('winner'), new_state.get('score_creator'), new_state.get('score_opponent')])
+    else:
+        put(owner or state['creator'], CARD3K_NS, 'pvp', new_state, game_id)
+        event('Card3kPvpMove', [game_id, addr, card_id, int(cell), flips, new_state['status'], new_state.get('result')])
     return {
         'ok': True,
         'status': new_state['status'],
@@ -975,7 +1160,7 @@ def card3k_exp_upgrade(info, args):
     assert len(a) >= 1, 'card3k_card_id_required'
     card, _, cid = _card3k_get_card(a[0])
     assert card['owner'] == addr, 'card3k_not_owner'
-    assert card.get('locked_by') is None, 'card3k_card_locked'
+    _card3k_assert_no_active_game(addr, None)
 
     name = card['name']
     level = int(card['level'])
@@ -1012,12 +1197,12 @@ def card3k_set_boss(info, args):
     assert type(card_ids) is list and len(card_ids) >= CARD3K_HAND_SIZE, 'card3k_need_5_cards'
     x = int(a[2])
     y = int(a[3])
+    _card3k_assert_no_active_game(addr, None)
     cards = []
     seen = set()
     for raw in card_ids:
         card, _, cid = _card3k_get_card(raw)
         assert card['owner'] == addr, 'card3k_boss_card_not_manager_owned'
-        assert card.get('locked_by') is None, 'card3k_card_locked'
         assert cid not in seen, 'card3k_duplicate_card'
         seen.add(cid)
         cards.append(cid)
@@ -1282,6 +1467,7 @@ def _card3k_pve_ai_move(state):
 
 
 def _card3k_settle_pve(state):
+    _card3k_clear_active_pve(state['player'], state['id'])
     board = _card3k_runtime_board(state)
     hands = _card3k_game_hands_map(state)
     placed = _card3k_placed_set(state)
@@ -1316,8 +1502,6 @@ def _card3k_settle_pve(state):
         state['status'] = 'finished'
         state['result'] = 'draw'
         state['winner'] = None
-    # unlock player cards (no exp in pve)
-    _card3k_unlock_cards(hands.get(player, []))
     return state
 
 
@@ -1344,7 +1528,7 @@ def card3k_pve_new(info, args):
 
     manager = _card3k_ensure_init()
     game_id = str(_card3k_next_counter_as(manager, 'game_count'))
-    cards = _card3k_lock_cards(selected, game_id, addr)
+    cards = _card3k_select_cards(selected, addr, None)
     card_ids = _card3k_assert_cards_owned_by(cards, addr)
 
     chain_hand = []
@@ -1361,13 +1545,13 @@ def card3k_pve_new(info, args):
         'board': _card3k_board_empty(),
         'board_control': {},
         'hands': {addr: card_ids, 'chain': chain_hand},
-        'placed': {},
         'move_no': 0,
         'winner': None,
         'result': None,
         'reward_drop_id': chain_hand[0],
     }
     put(addr, CARD3K_NS, 'pve', state, game_id)
+    _card3k_set_active_pve(addr, game_id)
     event('Card3kPveNew', [game_id, addr, boss_id, card_ids])
     return {'ok': True, 'game_id': game_id, 'boss_id': boss_id}
 
@@ -1393,10 +1577,7 @@ def card3k_pve_move(info, args):
     assert board[cell] is None, 'card3k_cell_occupied'
     card, cid = _card3k_require_player_card(state, addr, card_id)
     flips = _card3k_place_and_flip(board, cell, card, addr)
-    placed = _card3k_placed_set(state)
-    placed[cid] = cell
     _card3k_store_compact_board(state, board)
-    state['placed'] = placed
     state['move_no'] = int(state.get('move_no', 0)) + 1
     events = [{'by': addr, 'card_id': cid, 'cell': cell, 'flips': flips}]
 
@@ -1411,9 +1592,7 @@ def card3k_pve_move(info, args):
         ai_card, _, ai_cid_norm = _card3k_get_card_any(state, ai_cid)
         assert board[ai_cell] is None, 'card3k_cell_occupied'
         ai_flips = _card3k_place_and_flip(board, ai_cell, ai_card, 'chain')
-        placed[str(ai_cid_norm)] = ai_cell
         _card3k_store_compact_board(state, board)
-        state['placed'] = placed
         state['move_no'] = int(state.get('move_no', 0)) + 1
         events.append({'by': 'chain', 'card_id': str(ai_cid_norm), 'cell': ai_cell, 'flips': ai_flips})
         if _card3k_is_board_full(board):

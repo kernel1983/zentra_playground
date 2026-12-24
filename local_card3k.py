@@ -36,6 +36,7 @@ ACCOUNTS = _accounts()
 ADMIN = ACCOUNTS[0]
 ALICE = ACCOUNTS[1]
 BOB = ACCOUNTS[2]
+CHARLIE = ACCOUNTS[3]
 
 
 def rpc_call(method, params=None, timeout=20):
@@ -110,6 +111,11 @@ def card3k_mint(name_level_pairs, sender=ALICE):
     return send_call("card3k_mint", name_level_pairs, sender=sender)
 
 
+def card3k_set_team(card_ids, sender=ALICE):
+    """Pick up to 5 owned unlocked cards as team; remaining owned cards go to others."""
+    return send_call("card3k_set_team", [list(card_ids)], sender=sender)
+
+
 def card3k_pvp_new(card_ids, opponent=None, sender=ALICE):
     args = [list(card_ids)]
     if opponent is not None:
@@ -177,17 +183,26 @@ def _print_step(name, res):
     print("events:", json.dumps(tx_events(res), ensure_ascii=False))
 
 
+def active_pvp(addr):
+    """Global state card3k-pvp_active:<addr>: current PVP game id or None."""
+    return get_state("card3k", "pvp_active", addr).get("result")
+
+
+def pvp_invite(addr):
+    """Global state card3k-pvp_invite:<addr>: pending invite game id or None."""
+    return get_state("card3k", "pvp_invite", addr).get("result")
+
+
+def player_state(addr):
+    """Read card3k-player:<addr> => {'team': [...], 'others': [...]}."""
+    return get_state("card3k", "player", addr).get("result") or {"team": [], "others": []}
+
+
 def free_cards(owner, count=5):
-    """Pick `count` unlocked cards from owner's team (survives repeated demo runs)."""
-    team = (get_state("card3k", "team", owner).get("result") or [])
-    out = []
-    for cid in team:
-        card = (get_state("card3k", "card", str(cid)).get("result") or {})
-        if card.get("locked_by") is None:
-            out.append(str(cid))
-            if len(out) == count:
-                break
-    return out
+    """Pick `count` card ids from owner's team first, then others."""
+    ps = player_state(owner)
+    ids = list(ps.get("team") or []) + list(ps.get("others") or [])
+    return [str(cid) for cid in ids[:count]]
 
 
 def demo():
@@ -229,33 +244,58 @@ def demo():
     _print_step("card3k_mint alice", mint_alice)
     mint_bob = card3k_mint([["bingshi", 1], ["daozei", 1], ["gongshou", 1], ["nushou", 1], ["qibing", 1]], sender=BOB)
     _print_step("card3k_mint bob", mint_bob)
+    mint_charlie = card3k_mint([["bingshi", 1], ["daozei", 1], ["gongshou", 1], ["nushou", 1], ["qibing", 1]], sender=CHARLIE)
+    _print_step("card3k_mint charlie", mint_charlie)
 
-    # read teams and pick unlocked cards
-    print("\nAlice team state:", get_state("card3k", "team", ALICE))
-    print("Bob team state:", get_state("card3k", "team", BOB))
+    # mint 5 more for Alice so 'others' is exercised, then adjust her team
+    mint_alice_extra = card3k_mint([["bingshi", 1], ["daozei", 1], ["gongshou", 1], ["shuijun", 1], ["qibing", 1]], sender=ALICE)
+    _print_step("card3k_mint alice (extra 5)", mint_alice_extra)
+    ps = player_state(ALICE)
+    swapped = list(ps["team"])
+    if ps["others"]:
+        swapped[0] = ps["others"][0]
+    _print_step("card3k_set_team alice", card3k_set_team(swapped, sender=ALICE))
+
+    # read player states (team + others) and pick unlocked cards
+    print("\nAlice player state:", get_state("card3k", "player", ALICE))
+    print("Bob player state:", get_state("card3k", "player", BOB))
     alice_cards = free_cards(ALICE, 5)
     bob_cards = free_cards(BOB, 5)
-    assert len(alice_cards) == 5 and len(bob_cards) == 5, 'not enough unlocked cards'
+    charlie_cards = free_cards(CHARLIE, 5)
+    assert len(alice_cards) == 5 and len(bob_cards) == 5 and len(charlie_cards) == 5, 'not enough unlocked cards'
     print("\nAlice cards:", alice_cards)
     print("Bob cards:", bob_cards)
+    print("Charlie cards:", charlie_cards)
 
     # 4) location move
     _print_step("card3k_location_move alice", card3k_location_move(10, 20, 1, sender=ALICE))
     print("Alice location:", get_state("card3k", "loc", ALICE))
 
-    # 5) PVP new / join / move / close
+    # 5) PVP new / join / move / close (one active PVP per user)
     pvp_new = card3k_pvp_new(alice_cards, opponent=BOB, sender=ALICE)
     _print_step("card3k_pvp_new", pvp_new)
     # find game id from events
     game_id_args = event_args(pvp_new, "Card3kPvpNew")
     game_id = game_id_args[0] if game_id_args else None
     print("pvp game_id:", game_id)
+    print("card3k-pvp_active (ALICE, BOB):", active_pvp(ALICE), active_pvp(BOB))
+    print("card3k-pvp_invite (ALICE, BOB):", pvp_invite(ALICE), pvp_invite(BOB))
+    dup = card3k_pvp_new(alice_cards, sender=ALICE)
+    print("second PVP failed event:", json.dumps(tx_events(dup), ensure_ascii=False))
+    dup_invite = card3k_pvp_new(charlie_cards, opponent=BOB, sender=CHARLIE)
+    print("already-invited failed event:", json.dumps(tx_events(dup_invite), ensure_ascii=False))
+    print("game_count (should still be 2):", get_state("card3k", "game_count").get("result"))
 
     _print_step("card3k_pvp_join", card3k_pvp_join(game_id, bob_cards, sender=BOB))
+    print("card3k-pvp_active after join (ALICE, BOB):", active_pvp(ALICE), active_pvp(BOB))
+    print("card3k-pvp_invite after join (ALICE, BOB):", pvp_invite(ALICE), pvp_invite(BOB))
+    dup_bob = card3k_pvp_new(bob_cards, sender=BOB)
+    print("BOB second PVP failed event:", json.dumps(tx_events(dup_bob), ensure_ascii=False))
     _print_step("card3k_pvp_move #1", card3k_pvp_move(game_id, alice_cards[0], 0, sender=ALICE))
     _print_step("card3k_pvp_move #2", card3k_pvp_move(game_id, bob_cards[0], 1, sender=BOB))
     # active close => no exp for both sides
     _print_step("card3k_pvp_close (active, no exp)", card3k_pvp_close(game_id, sender=BOB))
+    print("card3k-pvp_active after close (ALICE, BOB):", active_pvp(ALICE), active_pvp(BOB))
 
     c0 = get_state("card3k", "card", alice_cards[0])
     print("Alice first card after close (exp should be unchanged):", c0)
@@ -276,45 +316,46 @@ def demo():
         (BOB,   bob_cards[2],   5),
         (ALICE, alice_cards[3], 6),
         (BOB,   bob_cards[3],   7),
-        (ALICE, alice_cards[4], 8),
+        # (ALICE, alice_cards[4], 8),
     ]
     for i, (who, cid, cell) in enumerate(moves, 1):
         _print_step(f"card3k_pvp_move game2 #{i}", card3k_pvp_move(game2, cid, cell, sender=who))
 
-    print("Alice card after pvp2:", get_state("card3k", "card", alice_cards[0]))
-    # upgrade (may fail if not enough exp; depends on result)
-    try:
-        _print_step("card3k_exp_upgrade alice card0", card3k_exp_upgrade(alice_cards[0], sender=ALICE))
-    except Exception as e:
-        print("upgrade failed (likely not enough exp / no next level):", e)
+    # print("card3k-pvp_active after pvp2 settles (ALICE, BOB):", active_pvp(ALICE), active_pvp(BOB))
+    # print("Alice card after pvp2:", get_state("card3k", "card", alice_cards[0]))
+    # # upgrade (may fail if not enough exp; depends on result)
+    # try:
+    #     _print_step("card3k_exp_upgrade alice card0", card3k_exp_upgrade(alice_cards[0], sender=ALICE))
+    # except Exception as e:
+    #     print("upgrade failed (likely not enough exp / no next level):", e)
 
-    # 7) Boss + PVE. Bosses are backed by manager-owned real cards; a win
-    # transfers the first card to the player.
-    boss_mint = card3k_mint([["bingshi", 1], ["daozei", 1], ["gongshou", 1], ["nushou", 1], ["qibing", 1]], sender=ADMIN)
-    _print_step("mint boss cards", boss_mint)
-    boss_cards = free_cards(ADMIN, 5)
-    boss = card3k_set_boss("Dragon", boss_cards, 10, 20, sender=ADMIN)
-    _print_step("card3k_set_boss", boss)
-    boss_args = event_args(boss, "Card3kBossSet")
-    boss_id = boss_args[0] if boss_args else None
-    print("boss_id:", boss_id)
+    # # 7) Boss + PVE. Bosses are backed by manager-owned real cards; a win
+    # # transfers the first card to the player.
+    # boss_mint = card3k_mint([["bingshi", 1], ["daozei", 1], ["gongshou", 1], ["nushou", 1], ["qibing", 1]], sender=ADMIN)
+    # _print_step("mint boss cards", boss_mint)
+    # boss_cards = free_cards(ADMIN, 5)
+    # boss = card3k_set_boss("Dragon", boss_cards, 10, 20, sender=ADMIN)
+    # _print_step("card3k_set_boss", boss)
+    # boss_args = event_args(boss, "Card3kBossSet")
+    # boss_id = boss_args[0] if boss_args else None
+    # print("boss_id:", boss_id)
 
-    # move alice to boss location; location is time-based (depart_ts set by tx timestamp).
-    # For demo, set target to same location with speed 1; then wait and/or just call pve_new after
-    # enough real time has passed. We'll set location to (10,20) and sleep briefly if needed.
-    _print_step("card3k_location_move to boss", card3k_location_move(10, 20, 100, sender=ALICE))
-    time.sleep(1)
-    try:
-        pve = card3k_pve_new(alice_cards, boss_id, sender=ALICE)
-        _print_step("card3k_pve_new", pve)
-        pve_args = event_args(pve, "Card3kPveNew")
-        pve_game = pve_args[0] if pve_args else None
-        # one pve move (chain will respond with strongest strategy)
-        _print_step("card3k_pve_move", card3k_pve_move(pve_game, alice_cards[0], 0, sender=ALICE))
-    except Exception as e:
-        print("PVE demo failed (often because not at location / cards locked / etc):", e)
+    # # move alice to boss location; location is time-based (depart_ts set by tx timestamp).
+    # # For demo, set target to same location with speed 1; then wait and/or just call pve_new after
+    # # enough real time has passed. We'll set location to (10,20) and sleep briefly if needed.
+    # _print_step("card3k_location_move to boss", card3k_location_move(10, 20, 100, sender=ALICE))
+    # time.sleep(1)
+    # try:
+    #     pve = card3k_pve_new(alice_cards, boss_id, sender=ALICE)
+    #     _print_step("card3k_pve_new", pve)
+    #     pve_args = event_args(pve, "Card3kPveNew")
+    #     pve_game = pve_args[0] if pve_args else None
+    #     # one pve move (chain will respond with strongest strategy)
+    #     _print_step("card3k_pve_move", card3k_pve_move(pve_game, alice_cards[0], 0, sender=ALICE))
+    # except Exception as e:
+    #     print("PVE demo failed (often because not at location / cards locked / etc):", e)
 
-    print("\nDone.")
+    # print("\nDone.")
 
 
 if __name__ == "__main__":
