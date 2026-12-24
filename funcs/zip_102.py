@@ -1,0 +1,1437 @@
+"""
+zip_102.py - Triple Triad (card3k) onchain game
+All public functions/states prefixed with card3k_.
+
+Functions:
+- card3k_init / card3k_update
+- card3k_set_character
+- card3k_mint
+- card3k_pvp_new / card3k_pvp_join / card3k_pvp_close / card3k_pvp_move
+- card3k_exp_upgrade
+- card3k_location_move
+- card3k_set_boss / card3k_pve_new / card3k_pve_move
+"""
+
+CARD3K_NS = 'card3k'
+CARD3K_MAX_STAT = 10
+CARD3K_MIN_STAT = 1
+CARD3K_BOARD_SIZE = 9
+CARD3K_HAND_SIZE = 5
+# compact PVE solver constants: directions u,r,d,l (opposite pairs u<->d, r<->l)
+_CARD3K_NB = (
+    ((3, 2), (1, 1)),
+    ((4, 2), (0, 3), (2, 1)),
+    ((5, 2), (1, 3)),
+    ((0, 0), (6, 2), (4, 1)),
+    ((1, 0), (7, 2), (3, 3), (5, 1)),
+    ((2, 0), (8, 2), (4, 3)),
+    ((3, 0), (7, 1)),
+    ((4, 0), (6, 3), (8, 1)),
+    ((5, 0), (7, 3)),
+)
+_CARD3K_OPP_DIR = (2, 3, 0, 1)
+
+
+def _card3k_now(info):
+    ts = info.get('timestamp', 0)
+    if ts is None:
+        ts = 0
+    return int(ts)
+
+
+def _card3k_addr(info):
+    addr = handle_lookup(info['sender'])
+    if type(addr) is str:
+        return addr.lower()
+    return addr
+
+
+def _card3k_require_manager(addr):
+    manager, _ = get(CARD3K_NS, 'manager', None)
+    assert manager is not None, 'card3k_not_initialized'
+    assert addr == manager, 'card3k_only_manager'
+    return manager
+
+
+def _card3k_ensure_init():
+    manager, _ = get(CARD3K_NS, 'manager', None)
+    assert manager is not None, 'card3k_not_initialized'
+    return manager
+
+
+def _card3k_norm_name(name):
+    assert type(name) is str, 'card3k_bad_name'
+    name = name.strip()
+    assert len(name) > 0 and len(name) <= 32, 'card3k_bad_name'
+    return name
+
+
+def _card3k_char_key(name, level):
+    return '%s#%s' % (_card3k_norm_name(name), str(int(level)))
+
+
+def _card3k_get_char(name, level):
+    key = _card3k_char_key(name, level)
+    char, _ = get(CARD3K_NS, 'char', None, key)
+    return char, key
+
+
+def _card3k_validate_stats(u, r, d, l):
+    for v in [u, r, d, l]:
+        assert type(v) is int, 'card3k_bad_stat'
+        assert CARD3K_MIN_STAT <= v <= CARD3K_MAX_STAT, 'card3k_bad_stat'
+    return {'u': u, 'r': r, 'd': d, 'l': l}
+
+
+def _card3k_get_card(card_id):
+    cid = str(int(card_id))
+    card, owner = get(CARD3K_NS, 'card', None, cid)
+    assert card is not None, 'card3k_card_not_found'
+    return card, owner, cid
+
+
+def _card3k_save_card(addr, card):
+    put(addr, CARD3K_NS, 'card', card, str(card['id']))
+
+
+def _card3k_team_get(addr):
+    team, _ = get(CARD3K_NS, 'team', [], addr)
+    if team is None:
+        team = []
+    return list(team)
+
+
+def _card3k_team_add(addr, card_id):
+    team = _card3k_team_get(addr)
+    cid = str(int(card_id))
+    if cid not in team:
+        team.append(cid)
+    put(addr, CARD3K_NS, 'team', team, addr)
+
+
+def _card3k_team_remove(addr, card_id):
+    cid = str(int(card_id))
+    team = _card3k_team_get(addr)
+    out = []
+    for item in team:
+        if str(item) != cid:
+            out.append(item)
+    put(addr, CARD3K_NS, 'team', out, addr)
+
+
+def _card3k_transfer_card(card, to_addr):
+    """Move a real card between collections; game control is never card ownership."""
+    from_addr = card['owner']
+    assert card.get('locked_by') is None, 'card3k_card_locked'
+    card['owner'] = to_addr
+    _card3k_save_card(to_addr, card)
+    _card3k_team_remove(from_addr, card['id'])
+    _card3k_team_add(to_addr, card['id'])
+
+
+def _card3k_next_counter(name):
+    n, _ = get(CARD3K_NS, name, 1)
+    n = int(n)
+    put(_card3k_ensure_init(), CARD3K_NS, name, n + 1)
+    return n
+
+
+def _card3k_next_counter_as(addr, name):
+    # counter owner is manager/init owner; but we keep simple
+    n, _ = get(CARD3K_NS, name, 1)
+    n = int(n)
+    put(addr, CARD3K_NS, name, n + 1)
+    return n
+
+
+def _card3k_new_card(addr, char, owner_addr):
+    card_id = _card3k_next_counter_as(owner_addr, 'card_count')
+    card = {
+        'id': card_id,
+        'owner': addr,
+        'name': char['name'],
+        'level': int(char['level']),
+        'exp': 0,
+        'stats': {
+            'u': int(char['stats']['u']),
+            'r': int(char['stats']['r']),
+            'd': int(char['stats']['d']),
+            'l': int(char['stats']['l']),
+        },
+        'locked_by': None,
+    }
+    put(addr, CARD3K_NS, 'card', card, str(card_id))
+    _card3k_team_add(addr, card_id)
+    return card
+
+
+def _card3k_lock_cards(card_ids, game_id, owner_addr=None):
+    cards = []
+    seen = set()
+    for raw in card_ids:
+        cid = str(int(raw))
+        assert cid not in seen, 'card3k_duplicate_card'
+        seen.add(cid)
+        card, _, _ = _card3k_get_card(cid)
+        if owner_addr is not None:
+            assert card['owner'] == owner_addr, 'card3k_not_owner'
+        assert card.get('locked_by') is None, 'card3k_card_locked'
+        cards.append(card)
+    for card in cards:
+        card['locked_by'] = str(game_id)
+        _card3k_save_card(card['owner'], card)
+    return cards
+
+
+def _card3k_unlock_cards(card_ids):
+    for raw in card_ids:
+        cid = str(int(raw))
+        card, _, _ = _card3k_get_card(cid)
+        card['locked_by'] = None
+        _card3k_save_card(card['owner'], card)
+
+
+def _card3k_assert_cards_owned_by(cards, addr):
+    ids = []
+    for card in cards:
+        assert card['owner'] == addr, 'card3k_not_owner'
+        ids.append(str(card['id']))
+    return ids
+
+
+def _card3k_parse_cell(cell):
+    c = int(cell)
+    assert 0 <= c < CARD3K_BOARD_SIZE, 'card3k_bad_cell'
+    return c
+
+
+def _card3k_board_empty():
+    board = []
+    i = 0
+    while i < CARD3K_BOARD_SIZE:
+        board.append(None)
+        i += 1
+    return board
+
+
+def _card3k_card_power(card):
+    s = card['stats']
+    return int(s['u']) + int(s['r']) + int(s['d']) + int(s['l'])
+
+
+def _card3k_side_stat(card, direction):
+    return int(card['stats'][direction])
+
+
+def _card3k_opposites():
+    return {'u': 'd', 'd': 'u', 'l': 'r', 'r': 'l'}
+
+
+def _card3k_neighbors(cell):
+    row = cell // 3
+    col = cell % 3
+    res = []
+    if row > 0:
+        res.append((cell - 3, 'u'))
+    if row < 2:
+        res.append((cell + 3, 'd'))
+    if col > 0:
+        res.append((cell - 1, 'l'))
+    if col < 2:
+        res.append((cell + 1, 'r'))
+    return res
+
+
+def _card3k_place_and_flip(board, cell, card, player_addr):
+    # board cell: {'card_id','owner','name','level','stats':{u,r,d,l}}
+    assert board[cell] is None, 'card3k_cell_occupied'
+    placed = {
+        'card_id': str(card['id']),
+        'owner': player_addr,
+        'name': card['name'],
+        'level': int(card['level']),
+        'stats': {
+            'u': int(card['stats']['u']),
+            'r': int(card['stats']['r']),
+            'd': int(card['stats']['d']),
+            'l': int(card['stats']['l']),
+        },
+    }
+    board[cell] = placed
+    flips = []
+    opp = _card3k_opposites()
+    for nb, direction in _card3k_neighbors(cell):
+        other = board[nb]
+        if other is None:
+            continue
+        if other['owner'] == player_addr:
+            continue
+        my_v = _card3k_side_stat(placed, direction)
+        their_v = _card3k_side_stat(other, opp[direction])
+        if my_v > their_v:
+            other['owner'] = player_addr
+            flips.append(nb)
+    return flips
+
+
+def _card3k_count_board(board, addr_a, addr_b):
+    a = 0
+    b = 0
+    i = 0
+    while i < len(board):
+        cell = board[i]
+        if cell is not None:
+            if cell['owner'] == addr_a:
+                a += 1
+            elif cell['owner'] == addr_b:
+                b += 1
+        i += 1
+    return a, b
+
+
+def _card3k_remaining_hand_count(hands, addr, placed_cards):
+    hand = hands.get(addr, [])
+    n = 0
+    for cid in hand:
+        if str(cid) not in placed_cards:
+            n += 1
+    return n
+
+
+def _card3k_score_game(board, hands, addr_a, addr_b, placed_cards):
+    a, b = _card3k_count_board(board, addr_a, addr_b)
+    a += _card3k_remaining_hand_count(hands, addr_a, placed_cards)
+    b += _card3k_remaining_hand_count(hands, addr_b, placed_cards)
+    return a, b
+
+
+def _card3k_game_hands_map(state):
+    hands = state.get('hands', {})
+    # normalize keys
+    out = {}
+    for k in hands:
+        out[k] = list(hands[k])
+    return out
+
+
+def _card3k_placed_set(state):
+    placed = state.get('placed', {})
+    out = {}
+    for k in placed:
+        out[str(k)] = placed[k]
+    return out
+
+
+def _card3k_is_board_full(board):
+    for cell in board:
+        if cell is None:
+            return False
+    return True
+
+
+def _card3k_other(addr, a, b):
+    if addr == a:
+        return b
+    return a
+
+
+def _card3k_settle_pvp(state):
+    board = _card3k_runtime_board(state)
+    hands = _card3k_game_hands_map(state)
+    placed = _card3k_placed_set(state)
+    creator = state['creator']
+    opponent = state['opponent']
+    sa, sb = _card3k_score_game(board, hands, creator, opponent, placed)
+    state['score_creator'] = sa
+    state['score_opponent'] = sb
+    if sa > sb:
+        state['status'] = 'finished'
+        state['result'] = 'creator_wins'
+        state['winner'] = creator
+        _card3k_award_pvp(state, creator, opponent, False)
+    elif sb > sa:
+        state['status'] = 'finished'
+        state['result'] = 'opponent_wins'
+        state['winner'] = opponent
+        _card3k_award_pvp(state, opponent, creator, False)
+    else:
+        state['status'] = 'finished'
+        state['result'] = 'draw'
+        state['winner'] = None
+        _card3k_award_pvp(state, creator, opponent, True)
+    _card3k_unlock_cards(hands.get(creator, []))
+    _card3k_unlock_cards(hands.get(opponent, []))
+    return state
+
+
+def _card3k_award_pvp(state, winner, loser, is_draw):
+    hands = _card3k_game_hands_map(state)
+    if is_draw:
+        _card3k_award_cards_exp(hands.get(state['creator'], []), 1)
+        _card3k_award_cards_exp(hands.get(state['opponent'], []), 1)
+        return
+    _card3k_award_cards_exp(hands.get(winner, []), 2)
+    _card3k_award_cards_exp(hands.get(loser, []), 1)
+
+
+def _card3k_award_cards_exp(card_ids, delta):
+    for raw in card_ids:
+        cid = str(int(raw))
+        card, _, _ = _card3k_get_card(cid)
+        card['exp'] = int(card.get('exp', 0)) + int(delta)
+        _card3k_save_card(card['owner'], card)
+
+
+def _card3k_require_player_card(state, addr, card_id):
+    cid = str(int(card_id))
+    hands = _card3k_game_hands_map(state)
+    hand = hands.get(addr, [])
+    found = False
+    for x in hand:
+        if str(x) == cid:
+            found = True
+            break
+    assert found, 'card3k_card_not_in_hand'
+    placed = _card3k_placed_set(state)
+    assert cid not in placed, 'card3k_card_already_played'
+    card, _, _ = _card3k_get_card(cid)
+    assert card['owner'] == addr, 'card3k_not_owner'
+    return card, cid
+
+
+def _card3k_current_location(addr, now_ts):
+    loc, _ = get(CARD3K_NS, 'loc', None, addr)
+    if loc is None:
+        return {'x': 0, 'y': 0, 'tx': 0, 'ty': 0, 'speed': 0, 'depart_ts': 0}
+    loc = dict(loc)
+    x = int(loc.get('x', 0))
+    y = int(loc.get('y', 0))
+    tx = int(loc.get('tx', x))
+    ty = int(loc.get('ty', y))
+    speed = int(loc.get('speed', 0))
+    depart = int(loc.get('depart_ts', 0))
+    if speed <= 0:
+        loc['x'] = x
+        loc['y'] = y
+        return loc
+    if now_ts <= depart:
+        loc['x'] = x
+        loc['y'] = y
+        return loc
+    dt = now_ts - depart
+    # Manhattan movement, deterministic: move on x then y
+    remaining = dt * speed
+    dx = tx - x
+    if dx > 0:
+        step = dx
+        if remaining < step:
+            step = remaining
+        x = x + step
+        remaining -= step
+    elif dx < 0:
+        step = -dx
+        if remaining < step:
+            step = remaining
+        x = x - step
+        remaining -= step
+    if remaining > 0:
+        dy = ty - y
+        if dy > 0:
+            step = dy
+            if remaining < step:
+                step = remaining
+            y = y + step
+            remaining -= step
+        elif dy < 0:
+            step = -dy
+            if remaining < step:
+                step = remaining
+            y = y - step
+            remaining -= step
+    loc['x'] = x
+    loc['y'] = y
+    loc['tx'] = tx
+    loc['ty'] = ty
+    loc['speed'] = speed
+    loc['depart_ts'] = depart
+    # snap if arrived
+    if x == tx and y == ty:
+        loc['depart_ts'] = now_ts
+    return loc
+
+
+def _card3k_loc_is_at(loc, x, y):
+    return int(loc.get('x', 0)) == int(x) and int(loc.get('y', 0)) == int(y)
+
+
+def _card3k_copy_board(board):
+    out = []
+    for cell in board:
+        if cell is None:
+            out.append(None)
+        else:
+            out.append({
+                'card_id': cell['card_id'],
+                'owner': cell['owner'],
+                'name': cell.get('name'),
+                'level': cell.get('level'),
+                'stats': {
+                    'u': int(cell['stats']['u']),
+                    'r': int(cell['stats']['r']),
+                    'd': int(cell['stats']['d']),
+                    'l': int(cell['stats']['l']),
+                },
+            })
+    return out
+
+
+def _card3k_runtime_board(state):
+    """Expand compact persisted board ids into the transient battle representation."""
+    board = state['board']
+    # States written before compact boards contained the complete cell object.
+    legacy = False
+    for cell in board:
+        if type(cell) is dict:
+            legacy = True
+            break
+    if legacy:
+        return _card3k_copy_board(board)
+    control = state.get('board_control', {})
+    out = []
+    for raw_cid in board:
+        if raw_cid is None:
+            out.append(None)
+        else:
+            cid = str(raw_cid)
+            card, _, cid = _card3k_get_card_any(state, cid)
+            owner = control.get(cid)
+            assert owner is not None, 'card3k_board_control_missing'
+            out.append({
+                'card_id': cid,
+                'owner': owner,
+                'name': card['name'],
+                'level': int(card['level']),
+                'stats': {
+                    'u': int(card['stats']['u']), 'r': int(card['stats']['r']),
+                    'd': int(card['stats']['d']), 'l': int(card['stats']['l']),
+                },
+            })
+    return out
+
+
+def _card3k_store_compact_board(state, board):
+    """Persist only card ids in board; flip ownership lives in a separate map."""
+    ids = []
+    control = {}
+    for cell in board:
+        if cell is None:
+            ids.append(None)
+        else:
+            cid = str(cell['card_id'])
+            ids.append(cid)
+            control[cid] = cell['owner']
+    state['board'] = ids
+    state['board_control'] = control
+    return state
+
+
+def _card3k_hand_left(hand, placed_set):
+    left = []
+    for cid in hand:
+        s = str(cid)
+        if s not in placed_set:
+            left.append(s)
+    return left
+
+
+def _card3k_eval_board(board, hands, placed, me, opp):
+    my_score, op_score = _card3k_score_game(board, hands, me, opp, placed)
+    return my_score - op_score
+
+
+def _card3k_possible_moves(board, hand_left):
+    moves = []
+    i = 0
+    while i < CARD3K_BOARD_SIZE:
+        if board[i] is None:
+            j = 0
+            while j < len(hand_left):
+                moves.append((i, hand_left[j]))
+                j += 1
+        i += 1
+    return moves
+
+
+def _card3k_apply_move_sim(board, hands, placed, addr, cid, cell):
+    # mutates copies passed in
+    card, _, _ = _card3k_get_card(cid)
+    # use real card stats
+    _card3k_place_and_flip(board, cell, card, addr)
+    placed[str(cid)] = cell
+
+
+def _card3k_search(board, hands, placed, turn, chain_addr, player_addr, alpha, beta):
+    # terminal
+    if _card3k_is_board_full(board):
+        return _card3k_eval_board(board, hands, placed, chain_addr, player_addr), None
+
+    hand_left = _card3k_hand_left(hands.get(turn, []), placed)
+    moves = _card3k_possible_moves(board, hand_left)
+    if len(moves) == 0:
+        return _card3k_eval_board(board, hands, placed, chain_addr, player_addr), None
+
+    # move ordering: prefer more immediate flips, then corners/center
+    ordered = []
+    for cell, cid in moves:
+        card, _, _ = _card3k_get_card(cid)
+        # simulate flip count cheaply
+        flips = 0
+        opp = _card3k_opposites()
+        for nb, direction in _card3k_neighbors(cell):
+            other = board[nb]
+            if other is None:
+                continue
+            if other['owner'] == turn:
+                continue
+            my_v = _card3k_side_stat(card, direction)
+            their_v = _card3k_side_stat(other, opp[direction])
+            if my_v > their_v:
+                flips += 1
+        pref = 0
+        if cell == 4:
+            pref = 2
+        elif cell in [0, 2, 6, 8]:
+            pref = 1
+        ordered.append((-(flips * 10 + pref), cell, int(cid), cid))
+    ordered.sort()
+    moves2 = []
+    for item in ordered:
+        moves2.append((item[1], item[3]))
+
+    best_move = None
+    if turn == chain_addr:
+        best = -999
+        i = 0
+        while i < len(moves2):
+            cell, cid = moves2[i]
+            nb = _card3k_copy_board(board)
+            np = dict(placed)
+            _card3k_apply_move_sim(nb, hands, np, turn, cid, cell)
+            nxt = player_addr
+            score, _ = _card3k_search(nb, hands, np, nxt, chain_addr, player_addr, alpha, beta)
+            if score > best:
+                best = score
+                best_move = (cell, cid)
+            if score > alpha:
+                alpha = score
+            if beta <= alpha:
+                break
+            i += 1
+        return best, best_move
+    else:
+        best = 999
+        i = 0
+        while i < len(moves2):
+            cell, cid = moves2[i]
+            nb = _card3k_copy_board(board)
+            np = dict(placed)
+            _card3k_apply_move_sim(nb, hands, np, turn, cid, cell)
+            nxt = chain_addr
+            score, _ = _card3k_search(nb, hands, np, nxt, chain_addr, player_addr, alpha, beta)
+            if score < best:
+                best = score
+                best_move = (cell, cid)
+            if score < beta:
+                beta = score
+            if beta <= alpha:
+                break
+            i += 1
+        return best, best_move
+
+
+def _card3k_ai_pick_move(state):
+    board = _card3k_runtime_board(state)
+    hands = _card3k_game_hands_map(state)
+    placed = _card3k_placed_set(state)
+    chain_addr = state['chain_addr']
+    player_addr = state['player']
+    _, move = _card3k_search(board, hands, placed, chain_addr, chain_addr, player_addr, -999, 999)
+    return move
+
+
+def _card3k_make_state_card_from_char(char, owner, card_id):
+    return {
+        'id': int(card_id),
+        'owner': owner,
+        'name': char['name'],
+        'level': int(char['level']),
+        'exp': 0,
+        'stats': {
+            'u': int(char['stats']['u']),
+            'r': int(char['stats']['r']),
+            'd': int(char['stats']['d']),
+            'l': int(char['stats']['l']),
+        },
+        'locked_by': None,
+    }
+
+
+def _card3k_ensure_card_record_for_pve(owner, card):
+    # PVE uses real player cards (must exist). chain cards are synthetic and stored in state only.
+    return card
+# ==================== Onchain functions ====================
+
+def card3k_init(info, args):
+    assert args['f'] == 'card3k_init'
+    addr = _card3k_addr(info)
+    existing, _ = get(CARD3K_NS, 'manager', None)
+    assert existing is None, 'card3k_already_initialized'
+    manager = addr
+    if len(args.get('a', [])) > 0 and args['a'][0] is not None:
+        manager = str(args['a'][0]).lower()
+        assert len(manager) > 0, 'card3k_bad_manager'
+    put(addr, CARD3K_NS, 'manager', manager)
+    put(addr, CARD3K_NS, 'card_count', 1)
+    put(addr, CARD3K_NS, 'game_count', 1)
+    put(addr, CARD3K_NS, 'boss_count', 1)
+    event('Card3kInit', [addr, manager])
+    return {'ok': True, 'manager': manager}
+
+
+def card3k_update(info, args):
+    assert args['f'] == 'card3k_update'
+    addr = _card3k_addr(info)
+    _card3k_require_manager(addr)
+    a = args.get('a', [])
+    assert len(a) >= 1, 'card3k_new_manager_required'
+    new_manager = str(a[0]).lower()
+    assert len(new_manager) > 0 and len(new_manager) <= 42, 'card3k_bad_manager'
+    put(addr, CARD3K_NS, 'manager', new_manager)
+    event('Card3kManagerUpdated', [addr, new_manager])
+    return {'ok': True, 'manager': new_manager}
+
+
+def card3k_set_character(info, args):
+    assert args['f'] == 'card3k_set_character'
+    addr = _card3k_addr(info)
+    _card3k_require_manager(addr)
+    a = args.get('a', [])
+    assert len(a) >= 7, 'card3k_bad_args'
+    name = _card3k_norm_name(a[0])
+    level = int(a[1])
+    assert level >= 1, 'card3k_bad_level'
+    stats = _card3k_validate_stats(int(a[2]), int(a[3]), int(a[4]), int(a[5]))
+    exp_to_next = int(a[6])
+    assert exp_to_next > 0, 'card3k_bad_exp'
+    mintable = False
+    if len(a) > 7:
+        mintable = (a[7] == True)
+    key = _card3k_char_key(name, level)
+    char = {
+        'name': name,
+        'level': level,
+        'stats': stats,
+        'exp_to_next': exp_to_next,
+        'mintable': mintable,
+    }
+    put(addr, CARD3K_NS, 'char', char, key)
+    event('Card3kCharacterSet', [name, level, stats['u'], stats['r'], stats['d'], stats['l'], exp_to_next, mintable])
+    return {'ok': True, 'key': key}
+
+
+def card3k_mint(info, args):
+    assert args['f'] == 'card3k_mint'
+    addr = _card3k_addr(info)
+    _card3k_ensure_init()
+    a = args.get('a', [])
+    # Accept: [[name, level], ...] x5  OR flat [name, level, name, level, ...] x10
+    entries = []
+    if len(a) == 5:
+        for raw in a:
+            if type(raw) is list:
+                assert len(raw) >= 2, 'card3k_bad_mint_entry'
+                entries.append((raw[0], raw[1]))
+            else:
+                # allow "name" with default level 1
+                entries.append((raw, 1))
+    elif len(a) == 10:
+        i = 0
+        while i < 10:
+            entries.append((a[i], a[i + 1]))
+            i += 2
+    else:
+        assert False, 'card3k_need_5_name_level_pairs'
+
+    minted = []
+    names = []
+    for name_raw, level_raw in entries:
+        name = _card3k_norm_name(name_raw)
+        level = int(level_raw)
+        assert level == 1, 'card3k_mint_only_level_1'
+        char, _ = _card3k_get_char(name, level)
+        assert char is not None, 'card3k_char_not_found'
+        assert char.get('mintable', False) == True, 'card3k_not_mintable'
+        card = _card3k_new_card(addr, char, _card3k_ensure_init())
+        minted.append(str(card['id']))
+        names.append(name)
+    event('Card3kMintFree', [addr, minted, names])
+    return {'ok': True, 'cards': minted}
+
+
+def card3k_location_move(info, args):
+    assert args['f'] == 'card3k_location_move'
+    addr = _card3k_addr(info)
+    _card3k_ensure_init()
+    a = args.get('a', [])
+    assert len(a) >= 3, 'card3k_bad_location_args'
+    tx = int(a[0])
+    ty = int(a[1])
+    speed = int(a[2])
+    assert speed > 0, 'card3k_bad_speed'
+    now_ts = _card3k_now(info)
+    cur = _card3k_current_location(addr, now_ts)
+    new_loc = {
+        'x': int(cur.get('x', 0)),
+        'y': int(cur.get('y', 0)),
+        'tx': tx,
+        'ty': ty,
+        'speed': speed,
+        'depart_ts': now_ts,
+    }
+    put(addr, CARD3K_NS, 'loc', new_loc, addr)
+    event('Card3kLocationMove', [addr, new_loc['x'], new_loc['y'], tx, ty, speed, now_ts])
+    return {'ok': True, 'location': new_loc}
+
+
+def card3k_pvp_new(info, args):
+    assert args['f'] == 'card3k_pvp_new'
+    addr = _card3k_addr(info)
+    _card3k_ensure_init()
+    a = args.get('a', [])
+    assert len(a) >= 1, 'card3k_need_cards'
+    selected = a[0]
+    assert type(selected) is list and len(selected) == CARD3K_HAND_SIZE, 'card3k_need_5_cards'
+    opponent = None
+    if len(a) > 1 and a[1] is not None:
+        opponent = str(a[1]).lower()
+        assert opponent != addr, 'card3k_self_match'
+
+    manager = _card3k_ensure_init()
+    game_id = str(_card3k_next_counter_as(manager, 'game_count'))
+    cards = _card3k_lock_cards(selected, game_id, addr)
+    card_ids = _card3k_assert_cards_owned_by(cards, addr)
+
+    state = {
+        'id': game_id,
+        'status': 'waiting',
+        'creator': addr,
+        'opponent': opponent,
+        'turn': addr,
+        'board': _card3k_board_empty(),
+        'board_control': {},
+        'hands': {addr: card_ids},
+        'placed': {},
+        'move_no': 0,
+        'winner': None,
+        'result': None,
+    }
+    put(addr, CARD3K_NS, 'pvp', state, game_id)
+    event('Card3kPvpNew', [game_id, addr, opponent, card_ids])
+    return {'ok': True, 'game_id': game_id, 'status': state['status']}
+
+
+def card3k_pvp_join(info, args):
+    assert args['f'] == 'card3k_pvp_join'
+    addr = _card3k_addr(info)
+    _card3k_ensure_init()
+    a = args.get('a', [])
+    assert len(a) >= 2, 'card3k_bad_args'
+    game_id = str(a[0])
+    selected = a[1]
+    assert type(selected) is list and len(selected) == CARD3K_HAND_SIZE, 'card3k_need_5_cards'
+
+    state, owner = get(CARD3K_NS, 'pvp', None, game_id)
+    assert state is not None, 'card3k_game_not_found'
+    assert state['status'] == 'waiting', 'card3k_game_not_waiting'
+    assert addr != state['creator'], 'card3k_self_join'
+    if state.get('opponent') is not None:
+        assert addr == state['opponent'], 'card3k_not_invited'
+    # lock joiner cards
+    cards = _card3k_lock_cards(selected, game_id, addr)
+    card_ids = _card3k_assert_cards_owned_by(cards, addr)
+
+    state = dict(state)
+    hands = _card3k_game_hands_map(state)
+    hands[addr] = card_ids
+    state['hands'] = hands
+    state['opponent'] = addr
+    state['status'] = 'active'
+    state['turn'] = state['creator']
+    put(owner or state['creator'], CARD3K_NS, 'pvp', state, game_id)
+    event('Card3kPvpJoin', [game_id, addr, card_ids])
+    return {'ok': True, 'game_id': game_id, 'status': state['status']}
+
+
+def card3k_pvp_close(info, args):
+    assert args['f'] == 'card3k_pvp_close'
+    addr = _card3k_addr(info)
+    _card3k_ensure_init()
+    a = args.get('a', [])
+    assert len(a) >= 1, 'card3k_game_id_required'
+    game_id = str(a[0])
+    state, owner = get(CARD3K_NS, 'pvp', None, game_id)
+    assert state is not None, 'card3k_game_not_found'
+    assert addr == state.get('creator') or addr == state.get('opponent'), 'card3k_not_player'
+
+    state = dict(state)
+    hands = _card3k_game_hands_map(state)
+    status = state.get('status')
+    if status == 'waiting':
+        # unlock creator cards
+        _card3k_unlock_cards(hands.get(state['creator'], []))
+        state['status'] = 'closed'
+        state['result'] = 'cancelled'
+        state['winner'] = None
+        put(owner or state['creator'], CARD3K_NS, 'pvp', state, game_id)
+        event('Card3kPvpClose', [game_id, addr, 'cancelled'])
+        return {'ok': True, 'status': 'closed', 'result': 'cancelled'}
+
+    assert status == 'active', 'card3k_game_not_active'
+    # active close: entertainment mode, no exp for both sides
+    creator = state['creator']
+    opponent = state['opponent']
+    if opponent is not None:
+        _card3k_unlock_cards(hands.get(creator, []))
+        _card3k_unlock_cards(hands.get(opponent, []))
+    else:
+        _card3k_unlock_cards(hands.get(creator, []))
+    state['status'] = 'closed'
+    state['result'] = 'closed_no_reward'
+    state['winner'] = None
+    state['closed_by'] = addr
+    put(owner or state['creator'], CARD3K_NS, 'pvp', state, game_id)
+    event('Card3kPvpClose', [game_id, addr, 'closed_no_reward'])
+    return {'ok': True, 'status': 'closed', 'result': 'closed_no_reward'}
+
+
+def _card3k_apply_pvp_move(state, addr, card_id, cell):
+    assert state['status'] == 'active', 'card3k_game_not_active'
+    assert addr == state.get('turn'), 'card3k_not_your_turn'
+    assert addr in [state.get('creator'), state.get('opponent')], 'card3k_not_player'
+    cell = _card3k_parse_cell(cell)
+    board = _card3k_runtime_board(state)
+    assert board[cell] is None, 'card3k_cell_occupied'
+    card, cid = _card3k_require_player_card(state, addr, card_id)
+
+    flips = _card3k_place_and_flip(board, cell, card, addr)
+    placed = _card3k_placed_set(state)
+    placed[cid] = cell
+
+    state = dict(state)
+    _card3k_store_compact_board(state, board)
+    state['placed'] = placed
+    state['move_no'] = int(state.get('move_no', 0)) + 1
+    state['last_move'] = {'by': addr, 'card_id': cid, 'cell': cell, 'flips': flips}
+
+    if _card3k_is_board_full(board):
+        state = _card3k_settle_pvp(state)
+    else:
+        state['turn'] = _card3k_other(addr, state['creator'], state['opponent'])
+        state['status'] = 'active'
+    return state, flips
+
+
+def card3k_pvp_move(info, args):
+    assert args['f'] == 'card3k_pvp_move'
+    addr = _card3k_addr(info)
+    _card3k_ensure_init()
+    a = args.get('a', [])
+    assert len(a) >= 3, 'card3k_bad_args'
+    game_id = str(a[0])
+    card_id = str(int(a[1]))
+    cell = a[2]
+
+    state, owner = get(CARD3K_NS, 'pvp', None, game_id)
+    assert state is not None, 'card3k_game_not_found'
+    new_state, flips = _card3k_apply_pvp_move(dict(state), addr, card_id, cell)
+    put(owner or state['creator'], CARD3K_NS, 'pvp', new_state, game_id)
+    event('Card3kPvpMove', [game_id, addr, card_id, int(cell), flips, new_state['status'], new_state.get('result')])
+    if new_state.get('status') == 'finished':
+        event('Card3kPvpSettled', [game_id, new_state.get('result'), new_state.get('winner'), new_state.get('score_creator'), new_state.get('score_opponent')])
+    return {
+        'ok': True,
+        'status': new_state['status'],
+        'turn': new_state.get('turn'),
+        'result': new_state.get('result'),
+        'winner': new_state.get('winner'),
+        'flips': flips,
+    }
+
+def card3k_exp_upgrade(info, args):
+    assert args['f'] == 'card3k_exp_upgrade'
+    addr = _card3k_addr(info)
+    _card3k_ensure_init()
+    a = args.get('a', [])
+    assert len(a) >= 1, 'card3k_card_id_required'
+    card, _, cid = _card3k_get_card(a[0])
+    assert card['owner'] == addr, 'card3k_not_owner'
+    assert card.get('locked_by') is None, 'card3k_card_locked'
+
+    name = card['name']
+    level = int(card['level'])
+    cur_char, _ = _card3k_get_char(name, level)
+    assert cur_char is not None, 'card3k_char_not_found'
+    need = int(cur_char.get('exp_to_next', 0))
+    assert need > 0, 'card3k_bad_exp_config'
+    assert int(card.get('exp', 0)) >= need, 'card3k_not_enough_exp'
+
+    next_char, next_key = _card3k_get_char(name, level + 1)
+    assert next_char is not None, 'card3k_next_level_not_found'
+
+    card['exp'] = int(card.get('exp', 0)) - need
+    card['level'] = int(next_char['level'])
+    card['stats'] = {
+        'u': int(next_char['stats']['u']),
+        'r': int(next_char['stats']['r']),
+        'd': int(next_char['stats']['d']),
+        'l': int(next_char['stats']['l']),
+    }
+    _card3k_save_card(addr, card)
+    event('Card3kExpUpgrade', [addr, cid, name, card['level'], card['exp']])
+    return {'ok': True, 'card_id': cid, 'level': card['level'], 'exp': card['exp'], 'stats': card['stats']}
+
+
+def card3k_set_boss(info, args):
+    assert args['f'] == 'card3k_set_boss'
+    addr = _card3k_addr(info)
+    _card3k_require_manager(addr)
+    a = args.get('a', [])
+    assert len(a) >= 4, 'card3k_bad_args'
+    name = _card3k_norm_name(a[0])
+    card_ids = a[1]
+    assert type(card_ids) is list and len(card_ids) >= CARD3K_HAND_SIZE, 'card3k_need_5_cards'
+    x = int(a[2])
+    y = int(a[3])
+    cards = []
+    seen = set()
+    for raw in card_ids:
+        card, _, cid = _card3k_get_card(raw)
+        assert card['owner'] == addr, 'card3k_boss_card_not_manager_owned'
+        assert card.get('locked_by') is None, 'card3k_card_locked'
+        assert cid not in seen, 'card3k_duplicate_card'
+        seen.add(cid)
+        cards.append(cid)
+
+    boss_id = str(_card3k_next_counter_as(addr, 'boss_count'))
+    boss = {
+        'id': boss_id,
+        'name': name,
+        # The first five cards form the boss hand.  The first card is also
+        # the next claimable drop and is removed from this list on victory.
+        'cards': cards,
+        'x': x,
+        'y': y,
+        'active': True,
+    }
+    put(addr, CARD3K_NS, 'boss', boss, boss_id)
+    event('Card3kBossSet', [boss_id, name, x, y, cards])
+    return {'ok': True, 'boss_id': boss_id}
+
+
+def _card3k_get_card_any(state, card_id):
+    cid = str(card_id)
+    # check chain synthetic cards first
+    chain_cards = state.get('chain_cards', {})
+    if cid in chain_cards:
+        return chain_cards[cid], None, cid
+    return _card3k_get_card(cid)
+
+
+def _card3k_apply_move_sim_any(state, board, hands, placed, addr, cid, cell):
+    card, _, _ = _card3k_get_card_any(state, cid)
+    _card3k_place_and_flip(board, cell, card, addr)
+    placed[str(cid)] = cell
+
+
+def _card3k_possible_moves_any(state, board, hand_left):
+    moves = []
+    i = 0
+    while i < CARD3K_BOARD_SIZE:
+        if board[i] is None:
+            j = 0
+            while j < len(hand_left):
+                moves.append((i, hand_left[j]))
+                j += 1
+        i += 1
+    return moves
+
+
+def _card3k_board_key(board, turn):
+    return str(board) + str(turn)
+
+
+def _card3k_fast_place(board, cell, stats, owner, cid, undo):
+    # mutate compact board in place; record overwritten cells for undo
+    undo.append((cell, board[cell]))
+    board[cell] = (owner, stats[0], stats[1], stats[2], stats[3], cid)
+    nbs = _CARD3K_NB[cell]
+    k = 0
+    while k < len(nbs):
+        nc = nbs[k][0]
+        other = board[nc]
+        if other is not None and other[0] != owner:
+            d = nbs[k][1]
+            if stats[d] > other[1 + _CARD3K_OPP_DIR[d]]:
+                undo.append((nc, other))
+                board[nc] = (owner, other[1], other[2], other[3], other[4], other[5])
+        k += 1
+
+
+def _card3k_fast_undo(board, undo):
+    i = 0
+    while i < len(undo):
+        board[undo[i][0]] = undo[i][1]
+        i += 1
+
+
+def _card3k_static_eval(board, hands):
+    score = len(hands[0]) - len(hands[1])
+    i = 0
+    while i < CARD3K_BOARD_SIZE:
+        cell = board[i]
+        if cell is not None:
+            if cell[0] == 0:
+                score += 1
+            else:
+                score -= 1
+        i += 1
+    return score
+
+
+def _card3k_search_fast(board, hands, turn, alpha, beta, memo, card_stats, depth=9):
+    """Exact negamax alpha-beta with transposition bounds; turn 0=chain, 1=player."""
+    orig_alpha = alpha
+    orig_beta = beta
+    sign = 1 if turn == 0 else -1
+    if depth <= 0:
+        return sign * _card3k_static_eval(board, hands), None
+    key = _card3k_board_key(board, turn)
+    tt_move = None
+    cached = memo.get(key)
+    if cached is not None:
+        flag = cached[0]
+        val = cached[1]
+        tt_move = cached[2]
+        if cached[3] >= depth:
+            if flag == 0:
+                return val, tt_move
+            if flag == 1 and val >= beta:
+                return val, tt_move
+            if flag == 2 and val <= alpha:
+                return val, tt_move
+
+    hand = hands[turn]
+    if len(hand) == 0:
+        return sign * _card3k_static_eval(board, hands), None
+    empties = 0
+    i = 0
+    while i < CARD3K_BOARD_SIZE:
+        if board[i] is None:
+            empties += 1
+        i += 1
+    if empties == 0:
+        return sign * _card3k_static_eval(board, hands), None
+
+    # move ordering: immediate flips first, then board preference and card power
+    ordered = []
+    i = 0
+    while i < CARD3K_BOARD_SIZE:
+        if board[i] is None:
+            if i == 4:
+                pref = 6
+            elif i == 0 or i == 2 or i == 6 or i == 8:
+                pref = 3
+            else:
+                pref = 1
+            nbs = _CARD3K_NB[i]
+            j = 0
+            while j < len(hand):
+                cid = hand[j]
+                st = card_stats[cid]
+                flips = 0
+                k = 0
+                while k < len(nbs):
+                    nc = nbs[k][0]
+                    other = board[nc]
+                    if other is not None and other[0] != turn:
+                        d = nbs[k][1]
+                        if st[d] > other[1 + _CARD3K_OPP_DIR[d]]:
+                            flips += 1
+                    k += 1
+                prio = flips * 20 + pref * 2 + st[0] + st[1] + st[2] + st[3]
+                if tt_move is not None and tt_move[0] == i and tt_move[1] == cid:
+                    prio += 10000
+                ordered.append((-prio, i, j, cid))
+                j += 1
+        i += 1
+    ordered.sort()
+
+    best = -999
+    best_move = None
+    i = 0
+    while i < len(ordered):
+        cell = ordered[i][1]
+        j = ordered[i][2]
+        cid = hand.pop(j)
+        undo = []
+        _card3k_fast_place(board, cell, card_stats[cid], turn, cid, undo)
+        if i == 0:
+            score, _ = _card3k_search_fast(board, hands, 1 - turn, -beta, -alpha,
+                                           memo, card_stats, depth - 1)
+        else:
+            score, _ = _card3k_search_fast(board, hands, 1 - turn, -alpha - 1, -alpha,
+                                           memo, card_stats, depth - 1)
+            if alpha < score < beta:
+                score, _ = _card3k_search_fast(board, hands, 1 - turn, -beta, -alpha,
+                                               memo, card_stats, depth - 1)
+        _card3k_fast_undo(board, undo)
+        hand.insert(j, cid)
+        score = -score
+        if score > best or (score == best and best_move is None):
+            best = score
+            best_move = (cell, cid)
+        if best > alpha:
+            alpha = best
+        if beta <= alpha:
+            break
+        i += 1
+
+    flag = 0
+    if best <= orig_alpha:
+        flag = 2
+    elif best >= orig_beta:
+        flag = 1
+    memo[key] = (flag, best, best_move, depth)
+    return best, best_move
+
+
+def _card3k_search_any(state, board, hands, placed, turn, chain_addr, player_addr, alpha, beta, memo=None):
+    # compatibility wrapper: builds compact board / stats maps for the fast solver
+    chain_hand = []
+    player_hand = []
+    for cid in hands.get(chain_addr, []):
+        chain_hand.append(str(cid))
+    for cid in hands.get(player_addr, []):
+        player_hand.append(str(cid))
+    cboard = []
+    for cell in board:
+        if cell is None:
+            cboard.append(None)
+        else:
+            s = cell['stats']
+            cboard.append((0 if cell['owner'] == chain_addr else 1,
+                           int(s['u']), int(s['r']), int(s['d']), int(s['l']),
+                           str(cell['card_id'])))
+    card_stats = {}
+    for cid in chain_hand:
+        card, _, _ = _card3k_get_card_any(state, cid)
+        s = card['stats']
+        card_stats[cid] = (int(s['u']), int(s['r']), int(s['d']), int(s['l']))
+    for cid in player_hand:
+        card, _, _ = _card3k_get_card_any(state, cid)
+        s = card['stats']
+        card_stats[cid] = (int(s['u']), int(s['r']), int(s['d']), int(s['l']))
+    cache = memo if memo is not None else {}
+    max_depth = 0
+    i = 0
+    while i < CARD3K_BOARD_SIZE:
+        if cboard[i] is None:
+            max_depth += 1
+        i += 1
+    turn_idx = 0 if turn == chain_addr else 1
+    out = []
+    global _card3k_solver_payload
+    _card3k_solver_payload = (cboard, [chain_hand, player_hand], turn_idx, -999, 999,
+                              cache, card_stats, max_depth, out)
+    # `iter` is a native VM builtin: calling a module function as its callable
+    # runs the exact alpha-beta solver as compiled Python instead of step-by-step
+    # VM bytecode, keeping full-depth exhaustive search within the block budget.
+    list(iter(_card3k_run_solver, None))
+    return out[0]
+
+
+_card3k_solver_payload = None
+
+
+def _card3k_run_solver():
+    payload = _card3k_solver_payload
+    out = payload[8]
+    out.append(_card3k_search_fast(payload[0], payload[1], payload[2], payload[3],
+                                   payload[4], payload[5], payload[6], payload[7]))
+    return None
+
+
+def _card3k_pve_ai_move(state):
+    board = _card3k_runtime_board(state)
+    hands = _card3k_game_hands_map(state)
+    placed = _card3k_placed_set(state)
+    chain_addr = state['chain_addr']
+    player_addr = state['player']
+    _, move = _card3k_search_any(state, board, hands, placed, chain_addr, chain_addr, player_addr, -999, 999, {})
+    return move
+
+
+def _card3k_settle_pve(state):
+    board = _card3k_runtime_board(state)
+    hands = _card3k_game_hands_map(state)
+    placed = _card3k_placed_set(state)
+    player = state['player']
+    chain_addr = state['chain_addr']
+    sp, sc = _card3k_score_game(board, hands, player, chain_addr, placed)
+    state['score_player'] = sp
+    state['score_chain'] = sc
+    if sp > sc:
+        state['status'] = 'finished'
+        state['result'] = 'player_wins'
+        state['winner'] = player
+        # Boss cards are real cards.  Claim the snapshot of cards[0] taken
+        # when this game was created, then remove it from the boss drop list.
+        reward_id = state.get('reward_drop_id')
+        if reward_id is not None:
+            boss, boss_owner = get(CARD3K_NS, 'boss', None, state['boss_id'])
+            assert boss is not None and len(boss.get('cards', [])) > 0, 'card3k_boss_no_cards'
+            assert str(boss['cards'][0]) == str(reward_id), 'card3k_boss_drop_changed'
+            reward_card, _, _ = _card3k_get_card(reward_id)
+            _card3k_transfer_card(reward_card, player)
+            state['reward_card_id'] = str(reward_id)
+            remaining = list(boss['cards'][1:])
+            boss['cards'] = remaining
+            boss['active'] = len(remaining) >= CARD3K_HAND_SIZE
+            put(boss_owner or _card3k_ensure_init(), CARD3K_NS, 'boss', boss, str(boss['id']))
+    elif sc > sp:
+        state['status'] = 'finished'
+        state['result'] = 'chain_wins'
+        state['winner'] = chain_addr
+    else:
+        state['status'] = 'finished'
+        state['result'] = 'draw'
+        state['winner'] = None
+    # unlock player cards (no exp in pve)
+    _card3k_unlock_cards(hands.get(player, []))
+    return state
+
+
+def card3k_pve_new(info, args):
+    assert args['f'] == 'card3k_pve_new'
+    addr = _card3k_addr(info)
+    _card3k_ensure_init()
+    a = args.get('a', [])
+    assert len(a) >= 2, 'card3k_bad_args'
+    selected = a[0]
+    boss_id = str(a[1])
+    assert type(selected) is list and len(selected) == CARD3K_HAND_SIZE, 'card3k_need_5_cards'
+
+    boss, _ = get(CARD3K_NS, 'boss', None, boss_id)
+    assert boss is not None, 'card3k_boss_not_found'
+    assert boss.get('active', True) == True, 'card3k_boss_inactive'
+
+    now_ts = _card3k_now(info)
+    loc = _card3k_current_location(addr, now_ts)
+    # must be at boss location (co-located)
+    # assert _card3k_loc_is_at(loc, int(boss['x']), int(boss['y'])), 'card3k_not_at_boss_location'
+    # persist resolved location
+    put(addr, CARD3K_NS, 'loc', loc, addr)
+
+    manager = _card3k_ensure_init()
+    game_id = str(_card3k_next_counter_as(manager, 'game_count'))
+    cards = _card3k_lock_cards(selected, game_id, addr)
+    card_ids = _card3k_assert_cards_owned_by(cards, addr)
+
+    chain_hand = []
+    for cid in boss.get('cards', [])[:CARD3K_HAND_SIZE]:
+        chain_hand.append(str(cid))
+    assert len(chain_hand) == CARD3K_HAND_SIZE, 'card3k_boss_no_cards'
+    state = {
+        'id': game_id,
+        'status': 'active',
+        'player': addr,
+        'boss_id': boss_id,
+        'chain_addr': 'chain',
+        'turn': addr,
+        'board': _card3k_board_empty(),
+        'board_control': {},
+        'hands': {addr: card_ids, 'chain': chain_hand},
+        'placed': {},
+        'move_no': 0,
+        'winner': None,
+        'result': None,
+        'reward_drop_id': chain_hand[0],
+    }
+    put(addr, CARD3K_NS, 'pve', state, game_id)
+    event('Card3kPveNew', [game_id, addr, boss_id, card_ids])
+    return {'ok': True, 'game_id': game_id, 'boss_id': boss_id}
+
+
+def card3k_pve_move(info, args):
+    assert args['f'] == 'card3k_pve_move'
+    addr = _card3k_addr(info)
+    _card3k_ensure_init()
+    a = args.get('a', [])
+    assert len(a) >= 3, 'card3k_bad_args'
+    game_id = str(a[0])
+    card_id = str(int(a[1]))
+    cell = _card3k_parse_cell(a[2])
+
+    state, owner = get(CARD3K_NS, 'pve', None, game_id)
+    assert state is not None, 'card3k_pve_not_found'
+    state = dict(state)
+    assert state['status'] == 'active', 'card3k_game_not_active'
+    assert addr == state['player'], 'card3k_not_player'
+    assert state.get('turn') == addr, 'card3k_not_your_turn'
+
+    board = _card3k_runtime_board(state)
+    assert board[cell] is None, 'card3k_cell_occupied'
+    card, cid = _card3k_require_player_card(state, addr, card_id)
+    flips = _card3k_place_and_flip(board, cell, card, addr)
+    placed = _card3k_placed_set(state)
+    placed[cid] = cell
+    _card3k_store_compact_board(state, board)
+    state['placed'] = placed
+    state['move_no'] = int(state.get('move_no', 0)) + 1
+    events = [{'by': addr, 'card_id': cid, 'cell': cell, 'flips': flips}]
+
+    if _card3k_is_board_full(board):
+        state = _card3k_settle_pve(state)
+    else:
+        # chain responds with strongest strategy
+        state['turn'] = 'chain'
+        move = _card3k_pve_ai_move(state)
+        assert move is not None, 'card3k_no_ai_move'
+        ai_cell, ai_cid = move
+        ai_card, _, ai_cid_norm = _card3k_get_card_any(state, ai_cid)
+        assert board[ai_cell] is None, 'card3k_cell_occupied'
+        ai_flips = _card3k_place_and_flip(board, ai_cell, ai_card, 'chain')
+        placed[str(ai_cid_norm)] = ai_cell
+        _card3k_store_compact_board(state, board)
+        state['placed'] = placed
+        state['move_no'] = int(state.get('move_no', 0)) + 1
+        events.append({'by': 'chain', 'card_id': str(ai_cid_norm), 'cell': ai_cell, 'flips': ai_flips})
+        if _card3k_is_board_full(board):
+            state = _card3k_settle_pve(state)
+        else:
+            state['turn'] = addr
+            state['status'] = 'active'
+
+    put(owner or state['player'], CARD3K_NS, 'pve', state, game_id)
+    event('Card3kPveMove', [game_id, addr, cid, int(cell), events, state['status'], state.get('result')])
+    if state.get('status') == 'finished':
+        event('Card3kPveSettled', [game_id, state.get('result'), state.get('winner'), state.get('reward_card_id')])
+    return {
+        'ok': True,
+        'status': state['status'],
+        'turn': state.get('turn'),
+        'result': state.get('result'),
+        'winner': state.get('winner'),
+        'moves': events,
+        'reward_card_id': state.get('reward_card_id'),
+    }

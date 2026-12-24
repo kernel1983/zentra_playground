@@ -40,6 +40,7 @@ class VM:
             'dict': dict,
             'list': list,
             'bytes': bytes,
+            'bool': bool,
             'tuple': tuple,
             'range': range,
             'len': len,
