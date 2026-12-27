@@ -111,9 +111,9 @@ def card3k_mint(name_level_pairs, sender=ALICE):
     return send_call("card3k_mint", name_level_pairs, sender=sender)
 
 
-def card3k_set_team(card_ids, sender=ALICE):
+def card3k_team(card_ids, sender=ALICE):
     """Pick up to 5 owned unlocked cards as team; remaining owned cards go to others."""
-    return send_call("card3k_set_team", [list(card_ids)], sender=sender)
+    return send_call("card3k_team", [list(card_ids)], sender=sender)
 
 
 def card3k_pvp_new(card_ids, opponent=None, sender=ALICE):
@@ -135,12 +135,28 @@ def card3k_pvp_move(game_id, card_id, cell, sender=ALICE):
     return send_call("card3k_pvp_move", [str(game_id), str(card_id), int(cell)], sender=sender)
 
 
+def card3k_set_pow_difficulty(level, difficulty, sender=ADMIN):
+    """level 0 = global default; otherwise sets leading-zero hex difficulty for that level (0..4)."""
+    return send_call("card3k_set_pow_difficulty", [int(level), int(difficulty)], sender=sender)
+
+
 def card3k_exp_upgrade(card_id, sender=ALICE):
     return send_call("card3k_exp_upgrade", [str(card_id)], sender=sender)
 
 
-def card3k_location_move(tx, ty, speed, sender=ALICE):
-    return send_call("card3k_location_move", [int(tx), int(ty), int(speed)], sender=sender)
+def card3k_set_place(name, x, y, neighbors=None, sender=ADMIN):
+    """neighbors: dict or list of [direction, place_name], e.g. [['east','chengdu']]."""
+    if neighbors is None:
+        neighbors = []
+    return send_call("card3k_set_place", [name, int(x), int(y), neighbors], sender=sender)
+
+
+def card3k_location_init(place_name, sender=ALICE):
+    return send_call("card3k_location_init", [place_name], sender=sender)
+
+
+def card3k_location_move(to_place, sender=ALICE):
+    return send_call("card3k_location_move", [to_place], sender=sender)
 
 
 def card3k_set_boss(name, card_ids, x, y, sender=ADMIN):
@@ -227,17 +243,20 @@ def demo():
 
     # 2) set whitelist characters (level 1, mintable)
     chars = [
-        ("bingshi", 1, 5, 5, 5, 5, 1, True),
+        ("bingshi", 1, 5, 5, 5, 5, 2, True),
         ("daozei",   1, 3, 6, 6, 3, 10, True),
         ("gongshou",  1, 2, 7, 3, 6, 10, True),
         ("shuijun",    1, 7, 2, 6, 3, 10, True),
         ("nushou",  1, 6, 6, 2, 4, 10, True),
         ("qibing",  1, 4, 4, 7, 5, 10, True),
-        # next level for upgrade demo
-        ("bingshi", 2, 7, 6, 6, 6, 20, False),
+        # next levels for PoW upgrade demo (L1->L2 needs 2 exp, L2->L3 needs 4 exp)
+        ("bingshi", 2, 7, 6, 6, 6, 4, False),
+        ("bingshi", 3, 9, 8, 8, 8, 10, False),
     ]
     for c in chars:
         _print_step(f"card3k_set_character {c[0]} L{c[1]}", card3k_set_character(*c, sender=ADMIN))
+    for lv in (1, 2, 3):
+        _print_step(f"card3k_set_pow_difficulty L{lv}", card3k_set_pow_difficulty(lv, lv, sender=ADMIN))
 
     # 3) mint free (name + level, whitelist level 1 only)
     mint_alice = card3k_mint([["bingshi", 1], ["daozei", 1], ["gongshou", 1], ["nushou", 1], ["qibing", 1]], sender=ALICE)
@@ -254,7 +273,7 @@ def demo():
     swapped = list(ps["team"])
     if ps["others"]:
         swapped[0] = ps["others"][0]
-    _print_step("card3k_set_team alice", card3k_set_team(swapped, sender=ALICE))
+    _print_step("card3k_team alice", card3k_team(swapped, sender=ALICE))
 
     # read player states (team + others) and pick unlocked cards
     print("\nAlice player state:", get_state("card3k", "player", ALICE))
@@ -267,9 +286,14 @@ def demo():
     print("Bob cards:", bob_cards)
     print("Charlie cards:", charlie_cards)
 
-    # 4) location move
-    _print_step("card3k_location_move alice", card3k_location_move(10, 20, 1, sender=ALICE))
-    print("Alice location:", get_state("card3k", "loc", ALICE))
+    # 4) location: admin sets places, player inits and moves to adjacent place
+    _print_step("card3k_set_place wujun", card3k_set_place("wujun", 1000, -1000, [["westnorth", "chengdu"], ["west", "jiankang"]], sender=ADMIN))
+    _print_step("card3k_set_place chengdu", card3k_set_place("chengdu", -500, -300, [["east", "jiankang"]], sender=ADMIN))
+    _print_step("card3k_set_place jiankang", card3k_set_place("jiankang", 900, -1050, [["east", "wujun"]], sender=ADMIN))
+    _print_step("card3k_location_init alice", card3k_location_init("wujun", sender=ALICE))
+    print("Alice location (init):", get_state("card3k", "loc", ALICE))
+    _print_step("card3k_location_move alice", card3k_location_move("chengdu", sender=ALICE))
+    print("Alice location (moving):", get_state("card3k", "loc", ALICE))
 
     # 5) PVP new / join / move / close (one active PVP per user)
     pvp_new = card3k_pvp_new(alice_cards, opponent=BOB, sender=ALICE)
@@ -316,10 +340,21 @@ def demo():
         (BOB,   bob_cards[2],   5),
         (ALICE, alice_cards[3], 6),
         (BOB,   bob_cards[3],   7),
-        # (ALICE, alice_cards[4], 8),
+        (ALICE, alice_cards[4], 8),
     ]
     for i, (who, cid, cell) in enumerate(moves, 1):
         _print_step(f"card3k_pvp_move game2 #{i}", card3k_pvp_move(game2, cid, cell, sender=who))
+
+    # 6b) PoW upgrade: each run burns 1 card-bound exp; L1->L2 needs 2 runs
+    if active_pvp(ALICE) is not None:
+        _print_step("card3k_pvp_close game2 (free cards for PoW)", card3k_pvp_close(game2, sender=ALICE))
+    card0 = get_state("card3k", "card", alice_cards[0]).get("result") or {}
+    print("Alice card0 before PoW:", card0)
+    for run in range(1, int(card0.get("exp", 0)) + 1):
+        tx = card3k_exp_upgrade(alice_cards[0], sender=ALICE)
+        _print_step(f"card3k_exp_upgrade run {run}", tx)
+        print("  Card3kExpUpgrade event:", json.dumps(tx_events(tx), ensure_ascii=False))
+        print("  Alice card0 after run:", get_state("card3k", "card", alice_cards[0]))
 
     # print("card3k-pvp_active after pvp2 settles (ALICE, BOB):", active_pvp(ALICE), active_pvp(BOB))
     # print("Alice card after pvp2:", get_state("card3k", "card", alice_cards[0]))
