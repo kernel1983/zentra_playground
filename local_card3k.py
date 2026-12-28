@@ -107,7 +107,7 @@ def card3k_set_character(name, level, up, right, down, left, exp_to_next, mintab
 
 
 def card3k_mint(name_level_pairs, sender=ALICE):
-    """name_level_pairs: [['Soldier',1], ...] (5 items). Only whitelist level-1 chars allowed."""
+    """1..5 cards as [['Soldier',1], ...]. Whitelist level-1 characters only."""
     return send_call("card3k_mint", name_level_pairs, sender=sender)
 
 
@@ -265,6 +265,7 @@ def demo():
     _print_step("card3k_mint bob", mint_bob)
     mint_charlie = card3k_mint([["bingshi", 1], ["daozei", 1], ["gongshou", 1], ["nushou", 1], ["qibing", 1]], sender=CHARLIE)
     _print_step("card3k_mint charlie", mint_charlie)
+    _print_step("card3k_mint charlie (single card)", card3k_mint([["bingshi", 1]], sender=CHARLIE))
 
     # mint 5 more for Alice so 'others' is exercised, then adjust her team
     mint_alice_extra = card3k_mint([["bingshi", 1], ["daozei", 1], ["gongshou", 1], ["shuijun", 1], ["qibing", 1]], sender=ALICE)
@@ -287,9 +288,9 @@ def demo():
     print("Charlie cards:", charlie_cards)
 
     # 4) location: admin sets places, player inits and moves to adjacent place
-    _print_step("card3k_set_place wujun", card3k_set_place("wujun", 1000, -1000, [["westnorth", "chengdu"], ["west", "jiankang"]], sender=ADMIN))
-    _print_step("card3k_set_place chengdu", card3k_set_place("chengdu", -500, -300, [["east", "jiankang"]], sender=ADMIN))
-    _print_step("card3k_set_place jiankang", card3k_set_place("jiankang", 900, -1050, [["east", "wujun"]], sender=ADMIN))
+    _print_step("card3k_set_place wujun", card3k_set_place("wujun", 1000, -1000, [["westnorth", "chengdu"], ["west", "jianye"]], sender=ADMIN))
+    _print_step("card3k_set_place chengdu", card3k_set_place("chengdu", -500, -300, [["east", "jianye"]], sender=ADMIN))
+    _print_step("card3k_set_place jianye", card3k_set_place("jianye", 900, -1050, [["east", "wujun"]], sender=ADMIN))
     _print_step("card3k_location_init alice", card3k_location_init("wujun", sender=ALICE))
     print("Alice location (init):", get_state("card3k", "loc", ALICE))
     _print_step("card3k_location_move alice", card3k_location_move("chengdu", sender=ALICE))

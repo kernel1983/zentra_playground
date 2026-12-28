@@ -951,23 +951,12 @@ def card3k_mint(info, args):
     addr = _card3k_addr(info)
     _card3k_ensure_init()
     a = args.get('a', [])
-    # Accept: [[name, level], ...] x5  OR flat [name, level, name, level, ...] x10
+    assert len(a) >= 1 and len(a) <= 5, 'card3k_bad_mint_count'
+    # Accept 1..5 cards as [[name, level], ...]
     entries = []
-    if len(a) == 5:
-        for raw in a:
-            if type(raw) is list:
-                assert len(raw) >= 2, 'card3k_bad_mint_entry'
-                entries.append((raw[0], raw[1]))
-            else:
-                # allow "name" with default level 1
-                entries.append((raw, 1))
-    elif len(a) == 10:
-        i = 0
-        while i < 10:
-            entries.append((a[i], a[i + 1]))
-            i += 2
-    else:
-        assert False, 'card3k_need_5_name_level_pairs'
+    for raw in a:
+        assert type(raw) is list and len(raw) >= 2, 'card3k_bad_mint_entry'
+        entries.append((raw[0], raw[1]))
 
     minted = []
     names = []
