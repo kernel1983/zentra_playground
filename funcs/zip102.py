@@ -67,12 +67,8 @@ def _card3k_norm_name(name):
     return name
 
 
-def _card3k_char_key(name, level):
-    return '%s#%s' % (_card3k_norm_name(name), str(int(level)))
-
-
 def _card3k_get_char(name, level):
-    key = _card3k_char_key(name, level)
+    key = '%s#%s' % (_card3k_norm_name(name), str(int(level)))
     char, _ = get(CARD3K_NS, 'char', None, key)
     return char, key
 
@@ -933,7 +929,7 @@ def card3k_set_character(info, args):
     mintable = False
     if len(a) > 7:
         mintable = (a[7] == True)
-    key = _card3k_char_key(name, level)
+    key = '%s#%s' % (_card3k_norm_name(name), str(int(level)))
     char = {
         'name': name,
         'level': level,
@@ -1371,41 +1367,41 @@ def card3k_exp_upgrade(info, args):
     return {'ok': True, 'card_id': cid, 'name': name, 'level': card['level'], 'exp': card['exp'], 'pow_exp': card['pow_exp'], 'nonce': nonce, 'hash': digest, 'difficulty': difficulty, 'leveled': leveled, 'stats': card['stats']}
 
 
-def card3k_set_boss(info, args):
-    assert args['f'] == 'card3k_set_boss'
-    addr = _card3k_addr(info)
-    _card3k_require_manager(addr)
-    a = args.get('a', [])
-    assert len(a) >= 4, 'card3k_bad_args'
-    name = _card3k_norm_name(a[0])
-    card_ids = a[1]
-    assert type(card_ids) is list and len(card_ids) >= CARD3K_HAND_SIZE, 'card3k_need_5_cards'
-    x = int(a[2])
-    y = int(a[3])
-    _card3k_assert_no_active_game(addr, None)
-    cards = []
-    seen = set()
-    for raw in card_ids:
-        card, _, cid = _card3k_get_card(raw)
-        assert card['owner'] == addr, 'card3k_boss_card_not_manager_owned'
-        assert cid not in seen, 'card3k_duplicate_card'
-        seen.add(cid)
-        cards.append(cid)
+# def card3k_set_boss(info, args):
+#     assert args['f'] == 'card3k_set_boss'
+#     addr = _card3k_addr(info)
+#     _card3k_require_manager(addr)
+#     a = args.get('a', [])
+#     assert len(a) >= 4, 'card3k_bad_args'
+#     name = _card3k_norm_name(a[0])
+#     card_ids = a[1]
+#     assert type(card_ids) is list and len(card_ids) >= CARD3K_HAND_SIZE, 'card3k_need_5_cards'
+#     x = int(a[2])
+#     y = int(a[3])
+#     _card3k_assert_no_active_game(addr, None)
+#     cards = []
+#     seen = set()
+#     for raw in card_ids:
+#         card, _, cid = _card3k_get_card(raw)
+#         assert card['owner'] == addr, 'card3k_boss_card_not_manager_owned'
+#         assert cid not in seen, 'card3k_duplicate_card'
+#         seen.add(cid)
+#         cards.append(cid)
 
-    boss_id = str(_card3k_next_counter_as(addr, 'boss_count'))
-    boss = {
-        'id': boss_id,
-        'name': name,
-        # The first five cards form the boss hand.  The first card is also
-        # the next claimable drop and is removed from this list on victory.
-        'cards': cards,
-        'x': x,
-        'y': y,
-        'active': True,
-    }
-    put(addr, CARD3K_NS, 'boss', boss, boss_id)
-    event('Card3kBossSet', [boss_id, name, x, y, cards])
-    return {'ok': True, 'boss_id': boss_id}
+#     boss_id = str(_card3k_next_counter_as(addr, 'boss_count'))
+#     boss = {
+#         'id': boss_id,
+#         'name': name,
+#         # The first five cards form the boss hand.  The first card is also
+#         # the next claimable drop and is removed from this list on victory.
+#         'cards': cards,
+#         'x': x,
+#         'y': y,
+#         'active': True,
+#     }
+#     put(addr, CARD3K_NS, 'boss', boss, boss_id)
+#     event('Card3kBossSet', [boss_id, name, x, y, cards])
+#     return {'ok': True, 'boss_id': boss_id}
 
 
 def _card3k_get_card_any(state, card_id):
