@@ -445,6 +445,28 @@ def _card3k_clear_pvp_participants(state):
         _card3k_clear_pvp_invite(state['opponent'], gid)
 
 
+def _card3k_refresh_game_min():
+    """Scan game ids downward and store the smallest unfinished game id.
+
+    Invariant: all game ids below card3k-game_min are finished/cleared.
+    """
+    gc, _ = get(CARD3K_NS, 'game_count', 1)
+    gc = int(gc)
+    min_unfinished = gc
+    i = gc - 1
+    while i >= 1:
+        gid = str(i)
+        state, _ = get(CARD3K_NS, 'pvp', None, gid)
+        if state is None:
+            state, _ = get(CARD3K_NS, 'pve', None, gid)
+        if state is not None:
+            min_unfinished = i
+        i -= 1
+    manager = _card3k_ensure_init()
+    put(manager, CARD3K_NS, 'game_min', min_unfinished)
+    return min_unfinished
+
+
 def _card3k_other(addr, a, b):
     if addr == a:
         return b
@@ -896,7 +918,7 @@ def card3k_init(info, args):
     put(addr, CARD3K_NS, 'manager', manager)
     put(addr, CARD3K_NS, 'card_count', 1)
     put(addr, CARD3K_NS, 'game_count', 1)
-    put(addr, CARD3K_NS, 'boss_count', 1)
+    put(addr, CARD3K_NS, 'game_min', 0)
     event('Card3kInit', [addr, manager])
     return {'ok': True, 'manager': manager}
 
@@ -1216,6 +1238,7 @@ def card3k_pvp_close(info, args):
     if status == 'waiting':
         _card3k_clear_pvp_participants(state)
         put(owner or state['creator'], CARD3K_NS, 'pvp', None, game_id)
+        _card3k_refresh_game_min()
         event('Card3kPvpClose', [game_id, addr, 'cancelled'])
         return {'ok': True, 'status': 'closed', 'result': 'cancelled'}
 
@@ -1223,6 +1246,7 @@ def card3k_pvp_close(info, args):
     # active close: entertainment mode, no exp for both sides
     _card3k_clear_pvp_participants(state)
     put(owner or state['creator'], CARD3K_NS, 'pvp', None, game_id)
+    _card3k_refresh_game_min()
     event('Card3kPvpClose', [game_id, addr, 'closed_no_reward'])
     return {'ok': True, 'status': 'closed', 'result': 'closed_no_reward'}
 
@@ -1268,6 +1292,7 @@ def card3k_pvp_move(info, args):
         # exp already awarded in _card3k_settle_pvp (winner 2 / loser 1 / draw 1 each);
         # clear the finished game state
         put(owner or state['creator'], CARD3K_NS, 'pvp', None, game_id)
+        _card3k_refresh_game_min()
         event('Card3kPvpMove', [game_id, addr, card_id, int(cell), flips, 'finished', new_state.get('result')])
         event('Card3kPvpSettled', [game_id, new_state.get('result'), new_state.get('winner'), new_state.get('score_creator'), new_state.get('score_opponent')])
     else:

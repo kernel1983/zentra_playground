@@ -55,6 +55,11 @@ def put(_owner, _asset, _var, _value, _key = None):
     state[k] = addr, copy.deepcopy(_value)
 
 def get(_asset, _var, _default = None, _key = None):
+    value, owner, _ = get_last(_asset, _var, _default, _key)
+    return value, owner
+
+
+def get_last(_asset, _var, _default = None, _key = None):
     global sender
     global states
 
@@ -72,9 +77,9 @@ def get(_asset, _var, _default = None, _key = None):
         state = states[block_num]
         if k in state:
             addr, v = state[k]
-            return copy.deepcopy(v), addr
+            return copy.deepcopy(v), addr, block_num
 
-    return copy.deepcopy(value), None
+    return copy.deepcopy(value), None, None
 
 def event(_event, _args):
     global states, latest_block_number

@@ -51,7 +51,7 @@ class GetLatestStateAPIHandler(BaseHandler):
 
         # format: asset-var:key (e.g., BTC-balance:0xabc...)
         if '-' not in prefix:
-            self.finish({'result': None})
+            self.finish({'result': None, 'owner': None, 'block': None, 'txhash': None})
             return
         
         idx = prefix.index('-')
@@ -64,9 +64,14 @@ class GetLatestStateAPIHandler(BaseHandler):
             var = rest
             key = None
         
-        value, owner = space.get(asset, var, None, key)
-        print('value:', value, 'owner:', owner)
-        self.finish({'result': value, 'owner': owner})
+        value, owner, block = space.get_last(asset, var, None, key)
+        txhash = None
+        if block is not None:
+            tx_hashes = space.blocks.get(block, [])
+            if tx_hashes:
+                txhash = tx_hashes[-1]
+        print('value:', value, 'owner:', owner, 'block:', block, 'txhash:', txhash)
+        self.finish({'result': value, 'owner': owner, 'block': block, 'txhash': txhash})
 
 class QueryRecentStateAPIHandler(BaseHandler):
     def get(self):
